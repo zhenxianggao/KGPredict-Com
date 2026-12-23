@@ -1,918 +1,842 @@
-"""
-Training and evaluation for Drug Combination Ranking Model
+"""Sampled pretraining and exact, blockwise full-space fine-tuning."""
 
-Three-phase training:
-  Phase 1: Drug-Disease relevance  (KG drug-disease edges)
-  Phase 2: Drug-Drug synergy       (GT pairs, disease-agnostic)
-  Phase 3: Joint fine-tuning       (full disease-drug_i-drug_j GT)
-
-Key design for Phase 1 & 2 — "two-stage gradient" pattern
-──────────────────────────────────────────────────────────
-Problem: the encoder (3-layer CompGCN+RAAG over 420k edges) takes ~10-15s
-per forward pass. With batch_size=512 and 27k pairs, a naive per-batch
-encode gives 53 encoder passes/epoch = 10+ min/epoch = 80 hours total.
-
-Solution: split each epoch into two stages.
-
-  Stage A (batch loop): scorer MLP only
-    - encode_all() ONCE under no_grad -> detach -> store as drug/disease tables
-    - iterate batches: scorer MLP forward/backward using DETACHED embeddings
-    - scorer_optimizer.step() per batch  (encoder params excluded -- fix-D)
-
-  Stage B (epoch end): encoder update
-    - re-encode a random subsample WITH grad  (enc_samples <= 4096)
-    - BPR loss on subsample + optional GCL (drug + disease nodes -- fix-F)
-    - full optimizer.step()  (updates encoder + all shared params)
-
-Result: 3 encoder passes per epoch (Stage A no_grad, Stage B grad, GCL no_grad)
-regardless of dataset size. Scorer MLP batches are ~1ms each (pure MLP).
-
-[gcl]  Graph Contrastive Learning: one edge-dropped view encoded under
-       no_grad at epoch start; NT-Xent applied in Stage B for both drug
-       and disease nodes.
-
-[ohnm] Online Hard Negative Mining in Phase 3: re-mine every ohnm_interval
-       epochs and mix with DataLoader's random negatives.
-
-Bug fixes applied:
-  [fix-A] OHNM fallback no longer inserts the positive triplet as a negative.
-          Fallback now random-samples a valid (ni != nj, not a known positive)
-          pair until n_hard slots are filled.
-  [fix-B] OHNM candidate pool now filters out known GT positives for the
-          disease before selecting hard negatives, preventing false negatives.
-  [fix-C] S2 auxiliary loss in Phase 3 now covers both drug_i and drug_j
-          symmetrically, matching the score_triplets() definition.
-  [fix-D] Stage A uses a dedicated scorer_optimizer (excludes encoder params)
-          so AdamW weight decay is not spuriously applied to the encoder
-          thousands of times with zero gradient.
-  [fix-E] Phase 2 negative sampling filters out self-pairs (neg_i == neg_j)
-          to avoid degenerate S1 MLP inputs [2e, e^2, 0].
-  [fix-F] Phase 1 GCL now contrasts both drug and disease nodes, matching
-          the drug-disease relevance objective of Phase 1.
-"""
-
+import csv
 import logging
-import os
-import time
 from collections import defaultdict
-from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
-import torch.nn.functional as F
-from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.nn import functional as F
 
-logger = logging.getLogger(__name__)
+from data import pair_id
 
-
-# -----------------------------------------------------------------------------
-# Loss functions
-# -----------------------------------------------------------------------------
-
-def bpr_loss(pos_scores: torch.Tensor, neg_scores: torch.Tensor) -> torch.Tensor:
-    if neg_scores.dim() == 1:
-        neg_scores = neg_scores.unsqueeze(1)
-    return -F.logsigmoid(pos_scores.unsqueeze(1) - neg_scores).mean()
+LOG = logging.getLogger(__name__)
 
 
-def listnet_loss(pos_scores: torch.Tensor, neg_scores: torch.Tensor) -> torch.Tensor:
-    all_scores   = torch.cat([pos_scores.unsqueeze(1), neg_scores], dim=1)
-    labels       = torch.zeros_like(all_scores)
-    labels[:, 0] = 1.0
-    return -(labels * F.log_softmax(all_scores, dim=1)).sum(dim=1).mean()
+def chunks(length, size):
+    for start in range(0, length, size):
+        yield start, min(length, start + size)
 
-
-def combined_ranking_loss(pos_scores, neg_scores, alpha=0.5):
-    return (alpha * bpr_loss(pos_scores, neg_scores) +
-            (1 - alpha) * listnet_loss(pos_scores, neg_scores))
-
-
-def nt_xent_loss(z1: torch.Tensor, z2: torch.Tensor,
-                 temperature: float = 0.5) -> torch.Tensor:
-    """NT-Xent contrastive loss. z1, z2: [N, d]."""
-    N   = z1.size(0)
-    z1  = F.normalize(z1, dim=1)
-    z2  = F.normalize(z2, dim=1)
-    z   = torch.cat([z1, z2], dim=0)
-    sim = torch.mm(z, z.t()) / temperature
-    sim = sim.masked_fill(
-        torch.eye(2*N, dtype=torch.bool, device=z.device), float('-inf'))
-    labels = torch.cat([torch.arange(N, 2*N, device=z.device),
-                        torch.arange(0, N,   device=z.device)])
-    return F.cross_entropy(sim, labels)
-
-
-# -----------------------------------------------------------------------------
-# KG edge dropout  [gcl]
-# -----------------------------------------------------------------------------
-
-def _drop_edges(edge_index, edge_type, drop_rate):
-    keep = torch.rand(edge_index.size(1), device=edge_index.device) > drop_rate
-    return edge_index[:, keep], edge_type[keep]
-
-
-# -----------------------------------------------------------------------------
-# Metrics
-# -----------------------------------------------------------------------------
-
-def compute_ranking_metrics(ranks, ks=None):
-    if ks is None:
-        ks = [10, 20, 50, 100]
-    arr = np.array(ranks, dtype=np.float64)
-    m   = {'MRR': float(np.mean(1.0/arr)),
-           'MeanRank': float(np.mean(arr)),
-           'MedianRank': float(np.median(arr))}
-    for k in ks:
-        m[f'Hits@{k}'] = float(np.mean(arr <= k))
-    return m
-
-
-def _compute_auc_aupr_single(all_scores, pos_flat):
-    n_pos, n_total = len(pos_flat), len(all_scores)
-    n_neg = n_total - n_pos
-    if n_pos == 0 or n_neg == 0:
-        return float('nan'), float('nan')
-    pos_scores = all_scores[pos_flat]
-    sorted_asc = np.sort(all_scores)
-    rank_lo    = np.searchsorted(sorted_asc, pos_scores, side='left')
-    rank_hi    = np.searchsorted(sorted_asc, pos_scores, side='right')
-    ranks_asc  = (rank_lo + rank_hi) / 2.0 + 1
-    auc = float(np.clip(
-        (ranks_asc.sum() - n_pos*(n_pos+1)/2) / (n_pos*n_neg), 0.0, 1.0))
-    sorted_pos = np.sort(pos_scores)
-    rank_desc  = n_total - np.searchsorted(sorted_asc, pos_scores, side='right') + 1
-    n_above    = n_pos - np.searchsorted(sorted_pos, pos_scores, side='left')
-    aupr = float(np.mean(n_above / rank_desc))
-    return auc, aupr
-
-
-def _flat_pair_index(pi, pj, n_drugs):
-    N, pi, pj = n_drugs, pi.long(), pj.long()
-    if __debug__:
-        assert (pi >= 0).all() and (pj > pi).all() and (pj < N).all()
-    return pi * (2*N - pi - 1) // 2 + (pj - pi - 1)
-
-
-# -----------------------------------------------------------------------------
-# Trainer
-# -----------------------------------------------------------------------------
 
 class Trainer:
-    def __init__(self, model, kg_graph, config: dict, device: torch.device):
-        self.model  = model.to(device)
-        self.kg     = kg_graph.to(device)
-        self.config = config
-        self.device = device
+    def __init__(self, data, model, evidence, args, device):
+        self.data, self.model, self.evidence = data, model, evidence
+        self.args, self.device = args, device
+        self.edges = [(rel, direction, self.tensor(index))
+                      for rel, direction, index in data.edges]
+        # Directed node-pair keys of every message edge, for target-edge masking.
+        self.node_count = sum(len(ids) for ids in data.ids.values())
+        self.edge_keys = [index[0] * self.node_count + index[1] for _, _, index in data.edges]
+        self.i, self.j = torch.triu_indices(data.n_drugs, data.n_drugs, offset=1,
+                                            device=device)
+        self.rng = np.random.default_rng(args.seed)
+        self.train_known = {d: set(pairs.tolist())
+                            for d, pairs in data.by_disease["train"].items()}
+        self.pair_known = set(data.train_pairs.tolist())
+        # Softmax targets per training disease. Positives whose pair occurs in no other
+        # training disease (novel under leave-one-out) get `novel_weight` times the mass.
+        self.positive_targets = {}
+        for d, pairs in data.by_disease["train"].items():
+            novel = evidence.pair_count[pairs] <= 1
+            weight = np.where(novel, args.novel_weight, 1.0)
+            self.positive_targets[d] = (weight / weight.sum()).astype(np.float32)
+        # --- drug-pair task: rank diseases for a fixed pair -----------------------
+        self.task = getattr(args, "task", "disease")
+        self.pair_train_known = {p: set(diseases.tolist())
+                                 for p, diseases in data.by_pair["train"].items()}
+        self.disease_known = set().union(*self.pair_train_known.values()) \
+            if self.pair_train_known else set()
+        if self.task == "drug":
+            which = getattr(args, "disease_candidates", "labeled")
+            self.candidates = (data.label_diseases if which == "labeled"
+                               else np.arange(len(data.ids["disease"]), dtype=np.int64))
+            # Position of each candidate disease inside the score vector.
+            self.candidate_slot = np.full(len(data.ids["disease"]), -1, dtype=np.int64)
+            self.candidate_slot[self.candidates] = np.arange(len(self.candidates))
+            # Mirror of positive_targets: a positive is "novel" when its disease carries
+            # at most one training pair, the same rarity test applied to the other axis.
+            per_disease = np.zeros(len(data.ids["disease"]), dtype=np.float32)
+            for d, pairs in data.by_disease["train"].items():
+                per_disease[d] = len(pairs)
+            self.pair_targets = {}
+            for p, diseases in data.by_pair["train"].items():
+                novel = per_disease[diseases] <= 1
+                weight = np.where(novel, args.novel_weight, 1.0)
+                self.pair_targets[p] = (weight / weight.sum()).astype(np.float32)
 
-        self._drug_indices    = torch.arange(config['n_drugs'],    device=device)
-        self._disease_indices = torch.arange(config['n_diseases'], device=device)
+    def tensor(self, value):
+        return torch.as_tensor(value, device=self.device)
 
-        # Full optimizer: encoder + all scorers (used in Stage B and Phase 3)
-        self.optimizer = AdamW(
-            model.parameters(),
-            lr=config.get('lr', 1e-3),
-            weight_decay=config.get('weight_decay', 1e-4),
-        )
+    def _pretrain_negative_pairs(self, batch_size):
+        """Sample only for the disease-independent drug-pair pretraining task."""
+        n = self.data.n_drugs
+        count = self.args.negatives
+        output = np.empty((batch_size, count, 2), dtype=np.int64)
+        for row in range(batch_size):
+            negatives = []
+            for _ in range(12):
+                draws = self.rng.integers(n, size=(max(8, 3 * (count - len(negatives))), 2))
+                draws.sort(axis=1)
+                negatives.extend((a, b) for a, b in draws
+                                 if a < b and pair_id(a, b, n) not in self.pair_known)
+                if len(negatives) >= count:
+                    break
+            while len(negatives) < count:
+                a, b = sorted(self.rng.choice(n, size=2, replace=False))
+                if pair_id(a, b, n) not in self.pair_known:
+                    negatives.append((a, b))
+            output[row] = negatives[:count]
+        return output
 
-        # [fix-D] Scorer-only optimizer: used in Stage A so that encoder params
-        # never receive spurious AdamW weight decay when their gradient is zero.
-        scorer_params = (
-            list(model.s1_synergy.parameters()) +
-            list(model.s2_relevance.parameters()) +
-            list(model.s3_threeway.parameters()) +
-            [model.score_weights]
-        )
-        self.scorer_optimizer = AdamW(
-            scorer_params,
-            lr=config.get('lr', 1e-3),
-            weight_decay=config.get('weight_decay', 1e-4),
-        )
+    def _fold_inputs(self, rows):
+        """Hide both orientations before message passing or neighbor selection."""
+        drug = rows[:, 0] + self.data.offset["drug"]
+        disease = rows[:, 1] + self.data.offset["disease"]
+        hidden = np.concatenate((drug * self.node_count + disease,
+                                 disease * self.node_count + drug))
+        # Filter on the host where neighbor selection runs. Reuse device tensors
+        # for unchanged relations instead of transferring the entire KG per fold.
+        visible, edges = [], []
+        for (rel, direction, index), keys, original in zip(
+                self.data.edges, self.edge_keys, self.edges):
+            keep = ~np.isin(keys, hidden)
+            if keep.all():
+                visible.append((rel, direction, index))
+                edges.append(original)
+            else:
+                filtered = index[:, keep]
+                visible.append((rel, direction, filtered))
+                edges.append((rel, direction, self.tensor(filtered)))
+        set_inputs = None
+        if self.model.set_encoder is not None:
+            arrays = self.data.set_inputs(self.model.set_token_ids.shape[1], edges=visible)
+            set_inputs = tuple(self.tensor(x) for x in arrays)
+        return edges, set_inputs
 
-        n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        logger.info(f"Model total parameters: {n_params:,}")
-
-    # -------------------------------------------------------------------------
-    # Helpers
-    # -------------------------------------------------------------------------
-
-    def _kg_args(self):
-        return (self._drug_indices, self._disease_indices,
-                self.kg.gene_indices, self.kg.node_type_mask,
-                self.kg.edge_index, self.kg.edge_type)
-
-    def _kg_args_aug(self, edge_drop):
-        ei, et = _drop_edges(self.kg.edge_index, self.kg.edge_type, edge_drop)
-        return (self._drug_indices, self._disease_indices,
-                self.kg.gene_indices, self.kg.node_type_mask, ei, et)
-
-    def _reset_optimizer_state(self, new_lr: float):
-        for opt in (self.optimizer, self.scorer_optimizer):
-            opt.state.clear()
-            for pg in opt.param_groups:
-                pg['lr'] = new_lr
-        logger.info(f"  Optimizer state cleared; LR reset to {new_lr:.2e}")
-
-    @torch.no_grad()
-    def encode_all(self):
+    def _encode(self):
         self.model.eval()
-        return self.model.encode_all(*self._kg_args())
+        with torch.no_grad():
+            return self.model.encode(self.edges)
 
-    @torch.no_grad()
-    def _build_pair_index(self):
-        if hasattr(self, '_pair_i'):
-            return self._pair_i, self._pair_j
-        n = self.kg.n_drug
-        logger.info(f"  Building pair index: {n} drugs, {n*(n-1)//2:,} pairs ...")
-        idx = torch.triu_indices(n, n, offset=1, device=self.device)
-        self._pair_i = idx[0].to(torch.int32)
-        self._pair_j = idx[1].to(torch.int32)
-        return self._pair_i, self._pair_j
-
-    # -------------------------------------------------------------------------
-    # Phase 1 - Drug-Disease Relevance
-    # -------------------------------------------------------------------------
-
-    def train_phase1(self, n_epochs: int = 20):
-        """
-        Two-stage gradient pattern (see module docstring).
-
-        Stage A: no_grad encode -> detach -> S2 MLP batches -> scorer_optimizer step
-                 [fix-D] scorer_optimizer excludes encoder params -> no spurious decay
-        Stage B: with_grad encode (subsample) -> BPR + GCL -> full optimizer step
-                 [fix-F] GCL contrasts both drug AND disease nodes
-        """
-        logger.info("=" * 60)
-        logger.info("Phase 1: Drug-Disease Relevance Training")
-        logger.info("=" * 60)
-
-        pos_pairs = self.kg.drug_disease_pos_pairs
-        if not pos_pairs:
-            logger.warning("No drug-disease edges in KG - skipping Phase 1.")
+    def pretrain(self, phase, epochs):
+        if not epochs:
+            return
+        if phase == 1:
+            rows = np.asarray(sorted(self.data.roles["drug_disease_positive"]),
+                              dtype=np.int64).reshape(-1, 2)
+            if not len(rows):
+                LOG.info("Phase 1 skipped because there are no configured positive KG edges")
+                return
+            known = defaultdict(set)
+            for i, d in rows:
+                known[d].add(i)
+            available = {d: np.setdiff1d(np.arange(self.data.n_drugs), list(indices))
+                         for d, indices in known.items()}
+            rows = rows[[bool(len(available[d])) for d in rows[:, 1]]]
+            head = self.model.s2
+        else:
+            _, unique = np.unique(self.data.splits["train"][:, 1:], axis=0, return_index=True)
+            rows = self.data.splits["train"][unique]
+            if len(self.pair_known) == self.data.n_pairs:
+                LOG.info("Phase 2 skipped because every pair is a known positive")
+                return
+            head = torch.nn.ModuleList((self.model.pair_encoder, self.model.pair_bias))
+        if not len(rows):
             return
 
-        n_drugs     = self.kg.n_drug
-        batch_size  = self.config.get('phase1_batch_size', 1024)
-        neg_k       = self.config.get('phase1_neg_k', 10)
-        gcl_lambda  = self.config.get('gcl_lambda', 0.1)
-        edge_drop   = self.config.get('gcl_edge_drop', 0.1)
-        gcl_temp    = self.config.get('gcl_temperature', 0.5)
-        enc_samples = min(len(pos_pairs),
-                          self.config.get('phase1_enc_samples', 4096))
-
-        scheduler        = CosineAnnealingLR(self.optimizer,        T_max=n_epochs)
-        scorer_scheduler = CosineAnnealingLR(self.scorer_optimizer, T_max=n_epochs)
-        pos_tensor = torch.tensor(pos_pairs, dtype=torch.long, device=self.device)
-
-        logger.info(f"  Pairs: {len(pos_tensor):,} | batch: {batch_size} | "
-                    f"neg_k: {neg_k} | gcl_lambda: {gcl_lambda} | "
-                    f"enc_samples: {enc_samples}")
-
-        for epoch in range(n_epochs):
-            t_epoch = time.time()
-            self.model.train()
-
-            # [gcl] One augmented view, no_grad -- encode both drug AND disease
-            if gcl_lambda > 0:
-                self.model.eval()
-                with torch.no_grad():
-                    drug_v1, disease_v1 = self.model.encode_all(
-                        *self._kg_args_aug(edge_drop))
-                drug_v1    = drug_v1.detach()
-                disease_v1 = disease_v1.detach()   # [fix-F]
-                self.model.train()
+        def loss_for(batch, drugs, diseases):
+            if phase == 1:
+                i, d = batch.T
+                neg_i = np.stack([self.rng.choice(available[x], self.args.negatives) for x in d])
+                e_d, e_i = diseases[self.tensor(d)], drugs[self.tensor(i)]
+                pos = self.model.single(e_d, e_i)
+                neg = self.model.single(e_d[:, None].expand(-1, self.args.negatives, -1),
+                                        drugs[self.tensor(neg_i)])
             else:
-                drug_v1 = disease_v1 = None
+                _, i, j = self.tensor(batch).T
+                a, b = self.tensor(self._pretrain_negative_pairs(len(batch))).unbind(-1)
+                pos = self.model.pair_bias(self.model.pair(drugs[i], drugs[j])).squeeze(-1)
+                neg = self.model.pair_bias(self.model.pair(drugs[a], drugs[b])).squeeze(-1)
+            return F.softplus(neg - pos[:, None]).mean()
 
-            # -- Stage A: detached encode, scorer MLP batches ---------------
-            self.model.eval()
-            with torch.no_grad():
-                drug_det, disease_det = self.model.encode_all(*self._kg_args())
-            drug_det    = drug_det.detach()
-            disease_det = disease_det.detach()
+        # Every `encoder_every`-th batch re-encodes the graph with gradients and updates the
+        # KG encoder jointly with the head; the batches in between reuse those (detached)
+        # embeddings and only update the head. The default of 1 trains end to end.
+        scorer = torch.optim.AdamW(head.parameters(), lr=self.args.lr)
+        joint = torch.optim.AdamW(self.model.parameters(), lr=self.args.lr)
+        every = self.args.encoder_every
+        # Phase 1 target-edge masking: each epoch splits the supervised KG edges into
+        # folds of `mask_fraction`; a fold is trained on a graph without its own edges.
+        mask = phase == 1 and self.args.mask_fraction > 0
+        folds = max(1, round(1 / self.args.mask_fraction)) if mask else 1
+        step = 0
+        for epoch in range(1, epochs + 1):
             self.model.train()
-
-            perm       = torch.randperm(len(pos_tensor), device=self.device)
-            pos_perm   = pos_tensor[perm]
-            total_loss = 0.0
-            n_batches  = 0
-
-            for start in range(0, len(pos_perm), batch_size):
-                batch       = pos_perm[start: start + batch_size]
-                drug_idx    = batch[:, 0]
-                disease_idx = batch[:, 1]
-                B           = len(batch)
-
-                pos_scores = self.model.s2_relevance(
-                    disease_det[disease_idx], drug_det[drug_idx])
-                neg_idx    = torch.randint(0, n_drugs, (B, neg_k), device=self.device)
-                neg_scores = torch.stack([
-                    self.model.s2_relevance(
-                        disease_det[disease_idx], drug_det[neg_idx[:, k]])
-                    for k in range(neg_k)
-                ], dim=1)
-                loss = bpr_loss(pos_scores, neg_scores)
-
-                # [fix-D] scorer_optimizer only -- encoder params excluded,
-                # no spurious weight decay on zero-gradient encoder weights.
-                self.scorer_optimizer.zero_grad()
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-                self.scorer_optimizer.step()
-
-                total_loss += loss.item()
-                n_batches  += 1
-
-            # -- Stage B: encoder update on subsample -----------------------
-            sub_idx = torch.randperm(len(pos_tensor),
-                                     device=self.device)[:enc_samples]
-            sub   = pos_tensor[sub_idx]
-            d_s   = sub[:, 0]   # drug indices
-            dis_s = sub[:, 1]   # disease indices
-            Bs    = len(sub)
-
-            drug_g, disease_g = self.model.encode_all(*self._kg_args())
-
-            pos_s = self.model.s2_relevance(disease_g[dis_s], drug_g[d_s])
-            nid   = torch.randint(0, n_drugs, (Bs, neg_k), device=self.device)
-            neg_s = torch.stack([
-                self.model.s2_relevance(disease_g[dis_s], drug_g[nid[:, k]])
-                for k in range(neg_k)
-            ], dim=1)
-            enc_loss = bpr_loss(pos_s, neg_s)
-
-            if gcl_lambda > 0 and drug_v1 is not None:
-                uniq_drug = d_s.unique()
-                uniq_dis  = dis_s.unique()
-                # [fix-F] Contrastive loss on BOTH drug and disease nodes
-                enc_loss = (
-                    enc_loss
-                    + gcl_lambda * nt_xent_loss(
-                        drug_g[uniq_drug], drug_v1[uniq_drug],
-                        temperature=gcl_temp)
-                    + gcl_lambda * nt_xent_loss(
-                        disease_g[uniq_dis], disease_v1[uniq_dis],
-                        temperature=gcl_temp)
-                )
-
-            self.optimizer.zero_grad()
-            enc_loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-            self.optimizer.step()
-
-            scheduler.step()
-            scorer_scheduler.step()
-
-            if (epoch + 1) % 5 == 0:
-                logger.info(
-                    f"  [P1] Epoch {epoch+1:3d}/{n_epochs} | "
-                    f"Loss(A): {total_loss/n_batches:.4f} | "
-                    f"Loss(B): {enc_loss.item():.4f} | "
-                    f"LR: {scheduler.get_last_lr()[0]:.2e} | "
-                    f"time: {time.time()-t_epoch:.1f}s"
-                )
-
-        logger.info("Phase 1 complete.")
-
-    # -------------------------------------------------------------------------
-    # Phase 2 - Drug-Drug Synergy
-    # -------------------------------------------------------------------------
-
-    def train_phase2(self, train_loader, n_epochs: int = 20):
-        """
-        Same two-stage gradient pattern applied to S1 (drug-drug synergy).
-
-        [fix-D] Stage A uses scorer_optimizer (encoder excluded).
-        [fix-E] Negative self-pairs (neg_i == neg_j) are filtered out.
-        """
-        logger.info("=" * 60)
-        logger.info("Phase 2: Drug-Drug Synergy Training")
-        logger.info("=" * 60)
-
-        n_drugs     = self.kg.n_drug
-        neg_k       = self.config.get('phase2_neg_k', 10)
-        batch_size  = self.config.get('phase2_batch_size', 512)
-        gcl_lambda  = self.config.get('gcl_lambda', 0.1)
-        edge_drop   = self.config.get('gcl_edge_drop', 0.1)
-        gcl_temp    = self.config.get('gcl_temperature', 0.5)
-
-        self._reset_optimizer_state(self.config.get('lr', 1e-3))
-        scheduler        = CosineAnnealingLR(self.optimizer,        T_max=n_epochs)
-        scorer_scheduler = CosineAnnealingLR(self.scorer_optimizer, T_max=n_epochs)
-
-        unique_pairs = set()
-        for batch in train_loader:
-            for row in batch['pos']:
-                i, j = int(row[1]), int(row[2])
-                unique_pairs.add((min(i, j), max(i, j)))
-        pos_tensor = torch.tensor(list(unique_pairs), dtype=torch.long,
-                                  device=self.device)
-
-        enc_samples = min(len(pos_tensor),
-                          self.config.get('phase2_enc_samples', 4096))
-
-        logger.info(f"  Unique drug pairs: {len(pos_tensor):,} | "
-                    f"batch: {batch_size} | neg_k: {neg_k} | "
-                    f"gcl_lambda: {gcl_lambda} | enc_samples: {enc_samples}")
-
-        for epoch in range(n_epochs):
-            t_epoch = time.time()
-            self.model.train()
-
-            # [gcl] Augmented view
-            if gcl_lambda > 0:
-                self.model.eval()
-                with torch.no_grad():
-                    drug_v1, _ = self.model.encode_all(*self._kg_args_aug(edge_drop))
-                drug_v1 = drug_v1.detach()
-                self.model.train()
-            else:
-                drug_v1 = None
-
-            # -- Stage A ---------------------------------------------------
-            self.model.eval()
-            with torch.no_grad():
-                drug_det, _ = self.model.encode_all(*self._kg_args())
-            drug_det = drug_det.detach()
-            self.model.train()
-
-            perm       = torch.randperm(len(pos_tensor), device=self.device)
-            pos_perm   = pos_tensor[perm]
-            total_loss = 0.0
-            n_batches  = 0
-
-            for start in range(0, len(pos_perm), batch_size):
-                batch = pos_perm[start: start + batch_size]
-                i_idx = batch[:, 0]
-                j_idx = batch[:, 1]
-                B     = len(batch)
-
-                pos_scores = self.model.s1_synergy(drug_det[i_idx], drug_det[j_idx])
-
-                # [fix-E] Filter out self-pairs from negative sampling
-                neg_i = torch.randint(0, n_drugs, (B, neg_k), device=self.device)
-                neg_j = torch.randint(0, n_drugs, (B, neg_k), device=self.device)
-                bad = neg_i == neg_j
-                while bad.any():
-                    neg_j[bad] = torch.randint(
-                        0, n_drugs, (int(bad.sum()),), device=self.device)
-                    bad = neg_i == neg_j
-
-                neg_scores = torch.stack([
-                    self.model.s1_synergy(drug_det[neg_i[:,k]], drug_det[neg_j[:,k]])
-                    for k in range(neg_k)
-                ], dim=1)
-                loss = bpr_loss(pos_scores, neg_scores)
-
-                # [fix-D] scorer_optimizer only
-                self.scorer_optimizer.zero_grad()
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-                self.scorer_optimizer.step()
-
-                total_loss += loss.item()
-                n_batches  += 1
-
-            # -- Stage B ---------------------------------------------------
-            sub_idx = torch.randperm(len(pos_tensor),
-                                     device=self.device)[:enc_samples]
-            sub = pos_tensor[sub_idx]
-            i_s = sub[:, 0]
-            j_s = sub[:, 1]
-            Bs  = len(sub)
-
-            drug_g, _ = self.model.encode_all(*self._kg_args())
-
-            pos_s = self.model.s1_synergy(drug_g[i_s], drug_g[j_s])
-
-            # [fix-E] Filter self-pairs in Stage B negatives too
-            ni = torch.randint(0, n_drugs, (Bs, neg_k), device=self.device)
-            nj = torch.randint(0, n_drugs, (Bs, neg_k), device=self.device)
-            bad = ni == nj
-            while bad.any():
-                nj[bad] = torch.randint(
-                    0, n_drugs, (int(bad.sum()),), device=self.device)
-                bad = ni == nj
-
-            neg_s = torch.stack([
-                self.model.s1_synergy(drug_g[ni[:,k]], drug_g[nj[:,k]])
-                for k in range(neg_k)
-            ], dim=1)
-            enc_loss = bpr_loss(pos_s, neg_s)
-
-            if gcl_lambda > 0 and drug_v1 is not None:
-                uniq     = torch.cat([i_s, j_s]).unique()
-                enc_loss = enc_loss + gcl_lambda * nt_xent_loss(
-                    drug_g[uniq], drug_v1[uniq], temperature=gcl_temp)
-
-            self.optimizer.zero_grad()
-            enc_loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-            self.optimizer.step()
-
-            scheduler.step()
-            scorer_scheduler.step()
-
-            pad_n = train_loader.dataset.reset_pad_warnings()
-            if pad_n:
-                logger.warning(f"  [P2] Epoch {epoch+1}: {pad_n} neg-sampling pads")
-
-            if (epoch + 1) % 5 == 0:
-                logger.info(
-                    f"  [P2] Epoch {epoch+1:3d}/{n_epochs} | "
-                    f"Loss(A): {total_loss/n_batches:.4f} | "
-                    f"Loss(B): {enc_loss.item():.4f} | "
-                    f"LR: {scheduler.get_last_lr()[0]:.2e} | "
-                    f"time: {time.time()-t_epoch:.1f}s"
-                )
-
-        logger.info("Phase 2 complete.")
-
-    # -------------------------------------------------------------------------
-    # OHNM helper  [ohnm]
-    # -------------------------------------------------------------------------
+            order = self.rng.permutation(len(rows))
+            total = torch.zeros((), device=self.device)
+            batches = encoder_steps = 0
+            for fold in np.array_split(order, folds):
+                if not len(fold):
+                    continue
+                edges, set_inputs = self._fold_inputs(rows[fold]) if mask else (self.edges, None)
+                fresh = False
+                for start, stop in chunks(len(fold), self.args.batch_size):
+                    batch = rows[fold[start:stop]]
+                    # The first batch of a fold always re-encodes on the fold's graph.
+                    if step % every == 0 or not fresh:
+                        fresh = True
+                        joint.zero_grad(set_to_none=True)
+                        drugs, diseases = self.model.encode(edges, set_inputs=set_inputs)
+                        loss = loss_for(batch, drugs, diseases)
+                        loss.backward()
+                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                        joint.step()
+                        drugs, diseases = drugs.detach(), diseases.detach()
+                        encoder_steps += 1
+                    else:
+                        scorer.zero_grad(set_to_none=True)
+                        loss = loss_for(batch, drugs, diseases)
+                        loss.backward()
+                        scorer.step()
+                    total += loss.detach()
+                    batches += 1
+                    step += 1
+            LOG.info("phase=%s epoch=%s loss=%.5f batches=%s encoder_steps=%s",
+                     phase, epoch, total.item() / batches, batches, encoder_steps)
 
     @torch.no_grad()
-    def _mine_hard_negatives(self, all_pos, neg_ratio, pool_factor=50):
-        """
-        Mine hard negatives for each positive triplet (d, i, j).
+    def prepare(self):
+        self.drugs, self.diseases = self._encode()
+        self.pairs = torch.empty((self.data.n_pairs, self.model.pair_bias.in_features),
+                                 dtype=self.drugs.dtype, device=self.device)
+        for start, stop in chunks(self.data.n_pairs, self.args.pair_chunk):
+            self.pairs[start:stop] = self.model.pair(
+                self.drugs[self.i[start:stop]], self.drugs[self.j[start:stop]])
+        self.pair_inverse_norm = None
+        if self.model.soft_neighbors:
+            self.pair_inverse_norm = self.pairs.norm(dim=1).clamp_min(1e-12).reciprocal()
+            labels = self.data.splits["train"]
+            d, i, j = labels.T
+            pos = self.tensor(pair_id(i, j, self.data.n_drugs))
+            disease_ids = self.tensor(d)
+            prototypes = self.pairs.new_zeros((len(self.diseases), self.pairs.shape[1]))
+            prototypes.index_add_(0, disease_ids, self.pairs[pos] * self.pair_inverse_norm[pos, None])
+            counts = torch.bincount(disease_ids, minlength=len(self.diseases)).clamp_min(1)
+            self.training_prototypes = prototypes / counts[:, None]
+            self.neighbor_prototypes = {}
 
-        [fix-B] Candidate pool is filtered to exclude known GT positives for
-                disease d, preventing false negatives from poisoning training.
-        """
+    @torch.no_grad()
+    def prototypes_for(self, d_ids):
+        if not self.model.soft_neighbors:
+            return None
+        for d in d_ids:
+            if d not in self.neighbor_prototypes:
+                self.neighbor_prototypes[d] = self.evidence.neighbor_prototypes(
+                    d, self.training_prototypes)
+        return torch.stack([self.neighbor_prototypes[d] for d in d_ids])
+
+    @torch.no_grad()
+    def single_table(self, disease_emb):
+        n, batch = len(self.drugs), len(disease_emb)
+        return self.model.single(disease_emb[:, None].expand(-1, n, -1),
+                                 self.drugs[None].expand(batch, -1, -1))
+
+    def fine_block(self, context, evidence, pair_base, singles, start, stop):
+        """Final score of one pair block: weighted coarse S2 sum plus fine ranking.
+
+        Training and inference share this function, so the full-space loss optimizes
+        exactly the score that is ranked."""
+        z = self.pairs[start:stop]
+        i, j = self.i[start:stop], self.j[start:stop]
+        inv = None if self.pair_inverse_norm is None else self.pair_inverse_norm[start:stop]
+        interaction = self.model.interaction_block(context, z, i, j, inv) + pair_base[start:stop]
+        return self.model.combine(singles[:, i] + singles[:, j], interaction,
+                                  evidence.block(start, stop, i, j), evidence.context)
+
+    def _positive_columns(self, d_ids, start, stop):
+        rows, cols, targets, front = [], [], [], []
+        for row, d in enumerate(d_ids):
+            pos = self.data.by_disease["train"][d]
+            lo, hi = pos.searchsorted([start, stop])
+            if hi != lo:
+                cols.append(pos[lo:hi] - start)
+                rows.extend([row] * (hi - lo))
+                targets.extend(self.positive_targets[d][lo:hi])
+                front.extend([1 / len(pos)] * (hi - lo))
+        if not cols:
+            return None
+        return (self.tensor(np.asarray(rows, dtype=np.int64)), self.tensor(np.concatenate(cols)),
+                self.tensor(np.asarray(targets, dtype=np.float32)),
+                self.tensor(np.asarray(front, dtype=np.float32)))
+
+    def full_space_backward(self, d_ids):
+        """Differentiate the full-space fine-ranking loss in two passes.
+
+        Loss per disease = softmax NLL over all pairs
+            + front_weight * mean_p softplus(log sum_{c not positive} exp((s_c - s_p) / T)
+                                             - log target_rank),
+        the head-rank penalty: a positive is penalized once its soft rank among the
+        non-positive pairs exceeds target_rank. Pass 1 collects log Z, the competitor
+        log-mass M and the positive scores; pass 2 forms the exact gradient per block:
+            dL/ds_c = softmax(s)_c - target_c + w/T * exp(s_c / T - M) * sum_p a_p   (c not positive)
+            dL/ds_p = ... - w/T * a_p,   a_p = sigmoid(M - s_p / T - log target) / n_pos."""
+        disease_emb = self.diseases[self.tensor(d_ids)]
+        context = self.model.fine_context(disease_emb, self.drugs, self.prototypes_for(d_ids))
+        # Accumulate each block's gradients on the small tables, then backpropagate
+        # through the projections once without retaining the block graphs.
+        block_context = tuple(table.detach().requires_grad_() for table in context)
+        pair_base = self.model.pair_bias(self.pairs).squeeze(-1)
+        cached_base = pair_base.detach()
+        base_grad = torch.empty_like(cached_base)
+        evidence = self.evidence.batch(d_ids, self.device, self.args.pair_dropout,
+                                       int(self.rng.integers(2 ** 31)))
+        singles = self.single_table(disease_emb)
+        block_size = self.args.pair_chunk
+        count = len(d_ids)
+        weight = self.args.front_weight
+        temperature = self.args.front_temperature
+        log_target = float(np.log(self.args.front_target_rank))
+        log_z = torch.full((count,), -torch.inf, device=self.device)
+        competitors = torch.full((count,), -torch.inf, device=self.device)
+        positive_mean = torch.zeros((), device=self.device)
+        positive_scores = {}
+        with torch.no_grad():
+            for start, stop in chunks(self.data.n_pairs, block_size):
+                scores = self.fine_block(block_context, evidence, cached_base, singles,
+                                         start, stop)
+                log_z = torch.logaddexp(log_z, scores.logsumexp(dim=1))
+                positive = self._positive_columns(d_ids, start, stop)
+                if positive is not None:
+                    row, col, target, _ = positive
+                    positive_mean += (scores[row, col] * target).sum()
+                    positive_scores[start] = scores[row, col]
+                if weight:
+                    tempered = scores / temperature
+                    if positive is not None:
+                        tempered[row, col] = -torch.inf
+                    competitors = torch.logaddexp(competitors, tempered.logsumexp(dim=1))
+            front_loss = torch.zeros((), device=self.device)
+            pull = {}
+            mass = torch.zeros((count,), device=self.device)
+            if weight:
+                for start, s_p in positive_scores.items():
+                    row, _, _, share = self._positive_columns(d_ids, start,
+                                                              min(start + block_size,
+                                                                  self.data.n_pairs))
+                    excess = competitors[row] - s_p / temperature - log_target
+                    front_loss += (F.softplus(excess) * share).sum()
+                    pull[start] = excess.sigmoid() * share
+                    mass.index_add_(0, row, pull[start])
+
+        for start, stop in chunks(self.data.n_pairs, block_size):
+            scores = self.fine_block(block_context, evidence, cached_base, singles,
+                                     start, stop)
+            with torch.no_grad():
+                grad = (scores - log_z[:, None]).exp()
+                positive = self._positive_columns(d_ids, start, stop)
+                if weight:
+                    push = (scores / temperature - competitors[:, None]).exp()
+                    push.mul_(mass[:, None] * (weight / temperature))
+                    if positive is not None:
+                        push[positive[0], positive[1]] = 0
+                    grad += push
+                if positive is not None:
+                    row, col, target, _ = positive
+                    grad[row, col] -= target
+                    if weight:
+                        grad[row, col] -= pull[start] * (weight / temperature)
+                grad.div_(count)
+                base_grad[start:stop] = grad.sum(0)
+            scores.backward(grad)
+        torch.autograd.backward((*context, pair_base),
+                                (*(table.grad for table in block_context), base_grad))
+        nll = (log_z.sum() - positive_mean) / count
+        self.last_terms = (nll.item(), (front_loss / count).item())
+        return nll + weight * front_loss / count
+
+    def full_epochs(self):
+        if not self.args.full_epochs:
+            return
+        self.model.freeze_for_full_space()
+        LOG.info("KG encoder, drug-pair encoder and S2 frozen for full-space fine ranking")
+        self.prepare()
+        scalars = self.model.scalar_parameters()
+        scalar_ids = {id(p) for p in scalars}
+        others = [p for p in self.model.parameters()
+                  if p.requires_grad and id(p) not in scalar_ids]
+        opt = torch.optim.AdamW([
+            {"params": others},
+            {"params": scalars, "lr": self.args.evidence_lr, "weight_decay": 0.0},
+        ], lr=self.args.full_lr)
+        if self.task == "drug":
+            queries = np.asarray(sorted(self.data.by_pair["train"]), dtype=np.int64)
+            LOG.info("drug task: ranking %s candidate diseases for each of %s training "
+                     "drug pairs", len(self.candidates), len(queries))
+        else:
+            queries = np.asarray(sorted(self.data.by_disease["train"]), dtype=np.int64)
+        steps = self.args.full_epochs * -(-len(queries) // self.args.disease_batch)
+        if self.args.full_schedule == "cosine":
+            # Cosine decay to 10% of each group's learning rate over all full-space steps.
+            schedule = torch.optim.lr_scheduler.LambdaLR(
+                opt, lambda step: 0.1 + 0.45 * (1 + np.cos(np.pi * min(step, steps) / steps)))
+        else:
+            schedule = None
+        backward = (self.drug_space_backward if self.task == "drug"
+                    else self.full_space_backward)
+        for epoch in range(1, self.args.full_epochs + 1):
+            order = self.rng.permutation(queries)
+            total = torch.zeros((), device=self.device)
+            nll_total = front_total = 0.0
+            for start, stop in chunks(len(order), self.args.disease_batch):
+                opt.zero_grad(set_to_none=True)
+                loss = backward(order[start:stop])
+                if self.args.scalar_l2:
+                    # The availability weight otherwise grows without bound under softmax.
+                    (self.args.scalar_l2 * self.model.evidence_weight.square().sum()).backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                opt.step()
+                if schedule is not None:
+                    schedule.step()
+                total += loss * (stop - start)
+                nll_total += self.last_terms[0] * (stop - start)
+                front_total += self.last_terms[1] * (stop - start)
+            LOG.info("full-space epoch=%s loss=%.5f nll=%.5f front=%.5f coarse_weight=%.4f "
+                     "evidence_weight=%s", epoch, total.item() / len(queries),
+                     nll_total / len(queries), front_total / len(queries),
+                     self.model.coarse_weight.item(),
+                     [round(w, 4) for w in self.model.evidence_weight.tolist()])
+            yield epoch
+
+    @torch.no_grad()
+    def all_scores(self, d_ids, pair_base=None):
+        disease_emb = self.diseases[self.tensor(d_ids)]
+        evidence = self.evidence.batch(d_ids, self.device)
+        singles = self.single_table(disease_emb)
+        context = self.model.fine_context(disease_emb, self.drugs, self.prototypes_for(d_ids))
+        if pair_base is None:
+            pair_base = self.model.pair_bias(self.pairs).squeeze(-1)
+        scores = torch.empty((len(d_ids), self.data.n_pairs), device=self.device)
+        for start, stop in chunks(self.data.n_pairs, self.args.pair_chunk):
+            scores[:, start:stop] = self.fine_block(context, evidence, pair_base, singles,
+                                                    start, stop)
+        return scores
+
+    def pair_scores(self, p_ids, pair_base=None, grad=False):
+        """Score a batch of drug pairs against every candidate disease.
+
+        Returns (batch pairs, candidate diseases). The per-disease tables and the
+        evidence rows are built once per disease chunk and shared by the batch's pairs;
+        each pair then reuses `fine_block` with a one-pair wide block, so the drug task
+        scores exactly the same function as the disease task."""
+        if pair_base is None:
+            pair_base = self.model.pair_bias(self.pairs).squeeze(-1)
+        columns = []
+        for lo, hi in chunks(len(self.candidates), self.args.disease_chunk):
+            ids = [int(d) for d in self.candidates[lo:hi]]
+            disease_emb = self.diseases[self.tensor(np.asarray(ids))]
+            evidence = self.evidence.batch(ids, self.device)
+            singles = self.single_table(disease_emb)
+            context = self.model.fine_context(disease_emb, self.drugs,
+                                              self.prototypes_for(ids))
+            block = [self.fine_block(context, evidence, pair_base, singles, int(p),
+                                     int(p) + 1).squeeze(1) for p in p_ids]
+            columns.append(torch.stack(block))
+        scores = torch.cat(columns, dim=1)
+        return scores if grad else scores.detach()
+
+    def drug_space_backward(self, p_ids):
+        """Loss and gradients for one batch of drug pairs over all candidate diseases.
+
+        The candidate axis is small enough to hold in one graph, so this needs no
+        blockwise two-pass trick: the objective is the same softmax NLL plus head-rank
+        penalty as the disease task, with diseases in place of pairs."""
+        scores = self.pair_scores(p_ids, grad=True)
+        weight = self.args.front_weight
+        temperature = self.args.front_temperature
+        log_target = float(np.log(self.args.front_target_rank))
+        log_z = scores.logsumexp(dim=1)
+        nll = log_z.clone()
+        front = torch.zeros((), device=self.device)
+        for row, p in enumerate(p_ids):
+            positives = self.data.by_pair["train"][int(p)]
+            slots = self.tensor(self.candidate_slot[positives])
+            target = self.tensor(self.pair_targets[int(p)])
+            nll[row] = log_z[row] - (scores[row, slots] * target).sum()
+            if weight:
+                tempered = (scores[row] / temperature).index_fill(0, slots, -torch.inf)
+                excess = tempered.logsumexp(0) - scores[row, slots] / temperature - log_target
+                front = front + F.softplus(excess).mean()
+        count = len(p_ids)
+        nll = nll.mean()
+        front = front / count
+        self.last_terms = (nll.item(), front.item())
+        return nll + weight * front
+
+    def _filtered(self, d, positives):
+        """Training ground truth removed from disease d's candidates; its own
+        evaluation positives always stay. `disease` removes d's training pairs (the usual
+        filtered setting, as in KG_bib_2); `all` removes every training pair."""
+        known = (self.pair_known if self.args.filter_train == "all"
+                 else self.train_known.get(d, set()))
+        return known.difference(positives.tolist())
+
+    def _filtered_diseases(self, p, positives):
+        """Mirror of `_filtered` for the drug task: training diseases of pair p removed
+        from the candidate diseases, with p's own evaluation positives kept."""
+        known = (self.disease_known if self.args.filter_train == "all"
+                 else self.pair_train_known.get(p, set()))
+        return known.difference(positives.tolist())
+
+    @staticmethod
+    def disease_metrics(ranks, candidates):
+        """Per-disease ranking metrics from the 1-based ranks of its positives.
+
+        AUROC counts, for each positive, the negatives scored above it; AUPR is average
+        precision over the positives."""
+        ranks = np.sort(np.asarray(ranks, dtype=np.float64))
+        k = np.arange(1, len(ranks) + 1)
+        negatives = candidates - len(ranks)
+        negatives_above = ranks - k
+        return {"MRR": float((1 / ranks).mean()),
+                "Hits@1": float((ranks <= 1).mean()),
+                "Hits@10": float((ranks <= 10).mean()),
+                "Hits@100": float((ranks <= 100).mean()),
+                "AUROC": float(1 - negatives_above.mean() / negatives) if negatives else 1.0,
+                "AUPR": float((k / ranks).mean())}
+
+    @torch.no_grad()
+    def evaluate(self, split, ranks_path=None):
+        """Query-macro metrics: MRR, Hits@1/10/100, AUROC and AUPR are computed inside
+        one query and then averaged over queries, so the disease task reports a
+        disease-centred mean (one weight per disease) and the drug task reports a
+        drug-pair-centred mean (one weight per pair). `record_*` keys are the
+        record-level means, kept only as a diagnostic.
+
+        The query is a disease (disease task, ranking drug pairs) or a drug pair (drug
+        task, ranking diseases). The disease task uses standard filtered ranks (other
+        positives removed) and ranks unseen pairs against the full space minus every
+        training pair; see `_evaluate_disease`. The drug task keeps the original
+        `disease_metrics`. Groups average over the queries that have records in them."""
+        if split == "train" or split not in self.data.by_disease:
+            raise ValueError(f"Unknown evaluation split: {split}")
         self.model.eval()
-        drug_embs, disease_embs = self.encode_all()
-        w  = torch.softmax(self.model.score_weights, dim=0)
-        w1, w2  = w[0].item(), w[1].item()
-        n_drugs = self.kg.n_drug
+        if self.task == "drug":
+            return self._evaluate_drug(split, ranks_path)
+        return self._evaluate_disease(split, ranks_path)
 
-        # Build per-disease positive set for false-negative filtering [fix-B]
-        disease_pos: Dict[int, set] = defaultdict(set)
-        for d, i, j in all_pos:
-            ci, cj = min(i, j), max(i, j)
-            disease_pos[d].add((ci, cj))
+    def _negatives_above(self, scores, removed, pos_ids):
+        """Count, for each positive, the remaining candidates ranked above it.
 
-        result: Dict[tuple, list] = {}
+        `removed` marks pairs taken out of the candidate set (they are set to -inf, so
+        they never count). Ties with a remaining candidate are broken by pair id, as in
+        the original evaluation, so the order is strict and deterministic."""
+        masked = scores.masked_fill(removed, -torch.inf)
+        thresholds = scores[pos_ids]
+        counts = torch.zeros(len(pos_ids), dtype=torch.long, device=self.device)
+        for a, b in chunks(self.data.n_pairs, self.args.pair_chunk):
+            block = masked[a:b]
+            block_ids = torch.arange(a, b, device=self.device)
+            for lo, hi in chunks(len(pos_ids), 32):
+                threshold = thresholds[lo:hi, None]
+                ids = pos_ids[lo:hi, None]
+                counts[lo:hi] += ((block > threshold) |
+                                  ((block == threshold) & (block_ids < ids))).sum(1)
+        return counts.cpu().numpy()
 
-        for d, i, j in all_pos:
-            pos_set = disease_pos[d]
-            pool    = neg_ratio * pool_factor
-            ci      = torch.randint(0, n_drugs, (pool,), device=self.device)
-            cj      = torch.randint(0, n_drugs, (pool,), device=self.device)
+    @staticmethod
+    def filtered_metrics(negatives_above, negatives):
+        """Per-disease metrics in the standard filtered setting.
 
-            # [fix-B] Filter: remove self-pairs AND known GT positives for d
-            valid_mask = ci != cj
-            ci_list = ci[valid_mask].tolist()
-            cj_list = cj[valid_mask].tolist()
-            filtered_i, filtered_j = [], []
-            for a, b in zip(ci_list, cj_list):
-                ca, cb = min(a, b), max(a, b)
-                if (ca, cb) not in pos_set:
-                    filtered_i.append(a)
-                    filtered_j.append(b)
+        negatives_above[k] is the number of negatives ranked above positive k, so the
+        filtered rank is negatives_above + 1. AUROC = 1 - mean(negatives above) /
+        #negatives; AUPRC is average precision over the positives in the list made of
+        these positives and the negatives."""
+        above = np.sort(np.asarray(negatives_above, dtype=np.float64))
+        ranks = above + 1
+        k = np.arange(1, len(above) + 1)
+        return {"MRR": float((1 / ranks).mean()),
+                "Hits@1": float((ranks <= 1).mean()),
+                "Hits@10": float((ranks <= 10).mean()),
+                "Hits@100": float((ranks <= 100).mean()),
+                "AUROC": float(1 - above.mean() / negatives) if negatives else 1.0,
+                "AUPRC": float((k / (above + k)).mean())}
 
-            if not filtered_i:
-                continue
+    @torch.no_grad()
+    def _evaluate_disease(self, split, ranks_path=None):
+        """Disease-centred, standard filtered evaluation of the disease task.
 
-            ci = torch.tensor(filtered_i, dtype=torch.long, device=self.device)
-            cj = torch.tensor(filtered_j, dtype=torch.long, device=self.device)
+        For disease d with evaluation positives P_d (all groups):
+          * all / seen_pair: candidates = every pair minus the training pairs selected by
+            --filter-train (d's own, or every training pair) minus P_d; each positive is
+            ranked against these negatives only.
+          * unseen_pair: candidates = every pair minus EVERY training pair (seen in any
+            training disease) minus P_d, whatever --filter-train says; each unseen
+            positive of d is ranked against these negatives only.
+        MRR, Hits@1/10/100, AUROC and AUPRC are computed inside each disease and then
+        averaged over the diseases that have records in the group."""
+        n_pairs = self.data.n_pairs
+        if getattr(self, "_seen_mask", None) is None or self._seen_mask.device != self.device:
+            self._seen_mask = torch.zeros(n_pairs, dtype=torch.bool, device=self.device)
+            self._seen_mask[self.tensor(self.data.train_pairs)] = True
+        per_disease = defaultdict(list)
+        records = []
+        cases = self.data.by_disease[split]
+        diseases = sorted(cases)
+        pair_base = self.model.pair_bias(self.pairs).squeeze(-1)
+        for start, stop in chunks(len(diseases), self.args.disease_batch):
+            batch = diseases[start:stop]
+            all_scores = self.all_scores(batch, pair_base)
+            for d, scores in zip(batch, all_scores):
+                positives = np.asarray(cases[d], dtype=np.int64)
+                pos_ids = self.tensor(positives)
+                seen = self._seen_mask[pos_ids].cpu().numpy()
 
-            e_d    = disease_embs[d].unsqueeze(0).expand(ci.size(0), -1)
-            score  = (w1 * self.model.s1_synergy(drug_embs[ci], drug_embs[cj]) +
-                      w2 * (self.model.s2_relevance(e_d, drug_embs[ci]) +
-                            self.model.s2_relevance(e_d, drug_embs[cj])))
-            k      = min(neg_ratio, ci.size(0))
-            _, top = torch.topk(score, k=k)
-            result[(d, i, j)] = [(d, int(ci[t]), int(cj[t])) for t in top.tolist()]
+                # Setting of `all` and `seen_pair`: --filter-train, minus every positive.
+                removed = (self._seen_mask.clone() if self.args.filter_train == "all"
+                           else torch.zeros(n_pairs, dtype=torch.bool, device=self.device))
+                own = self.train_known.get(d)
+                if own and self.args.filter_train != "all":
+                    removed[self.tensor(np.fromiter(own, dtype=np.int64))] = True
+                removed[pos_ids] = True
+                general_above = self._negatives_above(scores, removed, pos_ids)
+                general_negatives = n_pairs - int(removed.sum())
+                per_disease["all"].append(
+                    self.filtered_metrics(general_above, general_negatives))
+                if seen.any():
+                    per_disease["seen_pair"].append(
+                        self.filtered_metrics(general_above[seen], general_negatives))
 
-        self.model.train()
+                # Setting of `unseen_pair`: every training pair and every positive removed.
+                unseen_above = np.full(len(positives), -1, dtype=np.int64)
+                if (~seen).any():
+                    strict = self._seen_mask.clone()
+                    strict[pos_ids] = True
+                    unseen_ids = pos_ids[self.tensor(~seen)]
+                    unseen_above[~seen] = self._negatives_above(scores, strict, unseen_ids)
+                    strict_negatives = n_pairs - int(strict.sum())
+                    per_disease["unseen_pair"].append(
+                        self.filtered_metrics(unseen_above[~seen], strict_negatives))
+
+                for k, pair in enumerate(positives.tolist()):
+                    group = "seen_pair" if seen[k] else "unseen_pair"
+                    group_rank = int(general_above[k] if seen[k] else unseen_above[k]) + 1
+                    records.append((d, pair, group_rank, group, int(general_above[k]) + 1))
+        result = {}
+        for group, rows in per_disease.items():
+            ranks = np.asarray([r[2] if group != "all" else r[4] for r in records
+                                if group == "all" or r[3] == group], dtype=np.float64)
+            result[group] = {"diseases": len(rows), "n": len(ranks),
+                             **{key: float(np.mean([row[key] for row in rows]))
+                                for key in rows[0]},
+                             "record_MRR": float((1 / ranks).mean()),
+                             "record_Hits@100": float((ranks <= 100).mean())}
+        result["all"]["average"] = "disease"
+        result["all"]["candidates"] = f"filtered ({self.args.filter_train})"
+        if "unseen_pair" in result:
+            result["unseen_pair"]["candidates"] = "full space minus all training pairs"
+        if ranks_path is not None:
+            self.write_disease_ranks(ranks_path, records)
         return result
 
-    # -------------------------------------------------------------------------
-    # Phase 3 - Joint Fine-tuning  (+OHNM)
-    # -------------------------------------------------------------------------
+    @torch.no_grad()
+    def list_ranks(self, split):
+        """One row per evaluation record (disease, drug pair) of the disease task, with
+        its score and its rank under three candidate sets of that disease's full space:
 
-    def train_phase3(self, train_loader, val_loader,
-                     n_epochs=100, checkpoint_path='best_model.pt',
-                     stage2_k=2000):
-        """
-        End-to-end fine-tuning with per-batch encode_all() (required for S3
-        to receive disease-specific gradients). Checkpoint on Val MRR.
+          rank_raw:        every pair minus the --filter-train training pairs; the
+                           disease's other positives still compete (original logs).
+          rank_filtered:   as rank_raw, with every positive of the disease removed
+                           (standard filtered rank; `all` / `seen_pair` metrics).
+          rank_no_seen:    every pair minus EVERY training pair minus every positive
+                           of the disease (`unseen_pair` metrics).
+        rank_group is the rank the group metrics use: rank_no_seen for an unseen pair,
+        rank_filtered for a seen one. Each rank is 1 + candidates ranked above, ties
+        broken by pair id."""
+        if self.task != "disease":
+            raise ValueError("list_ranks supports the disease task only")
+        if split == "train" or split not in self.data.by_disease:
+            raise ValueError(f"Unknown evaluation split: {split}")
+        self.model.eval()
+        n_pairs = self.data.n_pairs
+        seen_mask = torch.zeros(n_pairs, dtype=torch.bool, device=self.device)
+        seen_mask[self.tensor(self.data.train_pairs)] = True
+        cases = self.data.by_disease[split]
+        diseases = sorted(cases)
+        pair_base = self.model.pair_bias(self.pairs).squeeze(-1)
+        rows = []
+        for start, stop in chunks(len(diseases), self.args.disease_batch):
+            batch = diseases[start:stop]
+            for d, scores in zip(batch, self.all_scores(batch, pair_base)):
+                positives = np.asarray(cases[d], dtype=np.int64)
+                pos_ids = self.tensor(positives)
+                seen = seen_mask[pos_ids].cpu().numpy()
+                known = (seen_mask.clone() if self.args.filter_train == "all"
+                         else torch.zeros(n_pairs, dtype=torch.bool, device=self.device))
+                own = self.train_known.get(d)
+                if own and self.args.filter_train != "all":
+                    known[self.tensor(np.fromiter(own, dtype=np.int64))] = True
+                known[pos_ids] = False          # the disease's own positives stay ranked
+                raw = self._negatives_above(scores, known, pos_ids) + 1
+                filtered_removed = known.clone()
+                filtered_removed[pos_ids] = True
+                filtered = self._negatives_above(scores, filtered_removed, pos_ids) + 1
+                strict = seen_mask.clone()
+                strict[pos_ids] = True
+                no_seen = self._negatives_above(scores, strict, pos_ids) + 1
+                n_raw = n_pairs - int(known.sum())
+                n_filtered = n_pairs - int(filtered_removed.sum())
+                n_strict = n_pairs - int(strict.sum())
+                pos_scores = scores[pos_ids].float().cpu().numpy()
+                for k, pair in enumerate(positives.tolist()):
+                    rows.append({
+                        "disease": d, "pair": pair,
+                        "group": "seen_pair" if seen[k] else "unseen_pair",
+                        "score": float(pos_scores[k]),
+                        "rank_raw": int(raw[k]), "rank_filtered": int(filtered[k]),
+                        "rank_no_seen": int(no_seen[k]),
+                        "rank_group": int(filtered[k] if seen[k] else no_seen[k]),
+                        "positives": len(positives),
+                        "candidates_raw": n_raw,
+                        "negatives_filtered": n_filtered, "negatives_no_seen": n_strict})
+        return rows
 
-        [ohnm]  Hard negatives re-mined every ohnm_interval epochs.
-        [fix-A] OHNM fallback uses random sampling, not the positive itself.
-        [fix-C] S2 auxiliary loss covers both drug_i and drug_j symmetrically.
-        """
-        logger.info("=" * 60)
-        logger.info("Phase 3: Joint Fine-tuning")
-        logger.info("=" * 60)
-
-        for pg in self.optimizer.param_groups:
-            pg['lr'] = self.config.get('phase3_lr', 1e-4)
-        for pg in self.scorer_optimizer.param_groups:
-            pg['lr'] = self.config.get('phase3_lr', 1e-4)
-        self.optimizer.state.clear()
-        self.scorer_optimizer.state.clear()
-        logger.info(f"  LR: {self.config.get('phase3_lr', 1e-4):.2e}")
-
-        scheduler     = CosineAnnealingLR(self.optimizer, T_max=n_epochs)
-        best_mrr      = 0.0
-        patience      = self.config.get('patience', 10)
-        no_improve    = 0
-        lam           = self.config.get('aux_lambda', 0.1)
-        ohnm_interval = self.config.get('ohnm_interval', 10)
-        ohnm_mix      = self.config.get('ohnm_mix_ratio', 0.5)
-        neg_ratio     = self.config.get('neg_ratio', 5)
-        n_drugs       = self.kg.n_drug
-
-        logger.info(f"  stage2_k={stage2_k} | patience={patience} | "
-                    f"ohnm_interval={ohnm_interval} | ohnm_mix={ohnm_mix}")
-
-        all_pos = list({
-            (int(r[0]), int(r[1]), int(r[2]))
-            for batch in train_loader for r in batch['pos']
-        })
-        # Build GT positive set for OHNM filtering [fix-A, fix-B]
-        train_pos_set: Dict[int, set] = defaultdict(set)
-        for d, i, j in all_pos:
-            ci, cj = min(i, j), max(i, j)
-            train_pos_set[d].add((ci, cj))
-
-        hard_neg_dict: dict = {}
-
-        for epoch in range(n_epochs):
-            self.model.train()
-
-            if epoch % ohnm_interval == 0:
-                logger.info(f"  [OHNM] Mining hard negatives (epoch {epoch+1})...")
-                t0 = time.time()
-                hard_neg_dict = self._mine_hard_negatives(
-                    all_pos, neg_ratio=neg_ratio, pool_factor=50)
-                logger.info(f"  [OHNM] Done in {time.time()-t0:.1f}s")
-                self.model.train()
-
-            total_loss = 0.0
-            n_batches  = 0
-
-            for batch in train_loader:
-                pos  = batch['pos'].to(self.device)
-                negs = batch['negs'].to(self.device)
-                B, K, _ = negs.shape
-
-                if hard_neg_dict and ohnm_mix > 0:
-                    n_hard    = max(1, int(K * ohnm_mix))
-                    hard_rows = []
-                    for b in range(B):
-                        key = (int(pos[b,0]), int(pos[b,1]), int(pos[b,2]))
-                        hn  = hard_neg_dict.get(key, [])
-                        row = list(hn[:n_hard])
-
-                        # [fix-A] Fallback: random sampling, NEVER use the positive
-                        d_b     = int(pos[b, 0])
-                        pos_set = train_pos_set.get(d_b, set())
-                        attempts = 0
-                        while len(row) < n_hard and attempts < 200:
-                            attempts += 1
-                            ni = int(torch.randint(0, n_drugs, (1,)).item())
-                            nj = int(torch.randint(0, n_drugs, (1,)).item())
-                            if ni == nj:
-                                continue
-                            ca, cb = min(ni, nj), max(ni, nj)
-                            if (ca, cb) not in pos_set:
-                                row.append((d_b, ni, nj))
-
-                        # Last-resort: borrow from DataLoader random negatives
-                        # (extremely unlikely after 200 attempts)
-                        while len(row) < n_hard:
-                            row.append(tuple(negs[b, len(row) % K].tolist()))
-
-                        hard_rows.append(torch.tensor(row[:n_hard],
-                                                      dtype=torch.long,
-                                                      device=self.device))
-                    hard_t = torch.stack(hard_rows, 0)      # [B, n_hard, 3]
-                    negs   = torch.cat([hard_t, negs[:, n_hard:]], dim=1)
-
-                drug_embs, disease_embs = self.model.encode_all(*self._kg_args())
-
-                out_pos    = self.model.score_triplets(
-                    disease_embs[pos[:,0]], drug_embs[pos[:,1]], drug_embs[pos[:,2]])
-                pos_scores = out_pos['final']
-
-                neg_flat   = negs.reshape(B*K, 3)
-                out_neg    = self.model.score_triplets(
-                    disease_embs[neg_flat[:,0]],
-                    drug_embs[neg_flat[:,1]],
-                    drug_embs[neg_flat[:,2]])
-                neg_scores = out_neg['final'].reshape(B, K)
-
-                # [fix-C] S2 aux loss: symmetric over drug_i AND drug_j
-                # pos S2 = S2(d, drug_i) + S2(d, drug_j)
-                # neg S2 = S2(d, neg_1)  + S2(d, neg_2)   for each k
-                pos_s2 = (
-                    self.model.s2_relevance(
-                        disease_embs[pos[:,0]], drug_embs[pos[:,1]])
-                    + self.model.s2_relevance(
-                        disease_embs[pos[:,0]], drug_embs[pos[:,2]])
-                )
-                neg_s2 = torch.stack([
-                    self.model.s2_relevance(
-                        disease_embs[neg_flat[k::K, 0]],
-                        drug_embs[neg_flat[k::K, 1]])
-                    + self.model.s2_relevance(
-                        disease_embs[neg_flat[k::K, 0]],
-                        drug_embs[neg_flat[k::K, 2]])
-                    for k in range(K)
-                ], dim=1)
-
-                loss = (
-                    combined_ranking_loss(pos_scores, neg_scores)
-                    + lam * bpr_loss(out_pos['s1'], out_neg['s1'].reshape(B, K))
-                    + lam * bpr_loss(pos_s2, neg_s2)
-                )
-
-                self.optimizer.zero_grad()
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-                self.optimizer.step()
-                total_loss += loss.item()
-                n_batches  += 1
-
-            scheduler.step()
-
-            pad_n = train_loader.dataset.reset_pad_warnings()
-            if pad_n:
-                logger.warning(f"  [P3] Epoch {epoch+1}: {pad_n} neg-sampling pads")
-
-            if (epoch + 1) % 2 == 0:
-                metrics = self.evaluate_full_space(val_loader, stage2_k=stage2_k)
-                mrr     = metrics.get('MRR', 0.0)
-                w       = torch.softmax(self.model.score_weights, dim=0).detach().cpu()
-                logger.info(
-                    f"  [P3] Epoch {epoch+1:3d}/{n_epochs} | "
-                    f"TrainLoss: {total_loss/n_batches:.4f} | "
-                    f"MRR: {mrr:.4f} | "
-                    f"Hits@10: {metrics.get('Hits@10',0):.4f} | "
-                    f"Hits@20: {metrics.get('Hits@20',0):.4f} | "
-                    f"Hits@50: {metrics.get('Hits@50',0):.4f} | "
-                    f"Hits@100: {metrics.get('Hits@100',0):.4f} | "
-                    f"AUC: {metrics.get('AUC',0):.4f} | "
-                    f"AUPR: {metrics.get('AUPR',0):.4f} | "
-                    f"MeanRank: {metrics.get('MeanRank',0):.1f} | "
-                    f"MedianRank: {metrics.get('MedianRank',0):.1f} | "
-                    f"w=[S1:{w[0]:.2f} S2:{w[1]:.2f} S3:{w[2]:.2f}] | "
-                    f"LR: {scheduler.get_last_lr()[0]:.2e}"
-                )
-                if mrr > best_mrr:
-                    best_mrr = mrr
-                    torch.save(self.model.state_dict(), checkpoint_path)
-                    no_improve = 0
-                    logger.info(f"  Best MRR={best_mrr:.4f} -> {checkpoint_path}")
-                else:
-                    no_improve += 1
-                    logger.info(f"  No improve {no_improve}/{patience}")
-                    if no_improve >= patience:
-                        logger.info(f"  Early stopping at epoch {epoch+1}.")
-                        break
-
-        if os.path.exists(checkpoint_path):
-            self.model.load_state_dict(
-                torch.load(checkpoint_path, map_location=self.device,
-                           weights_only=True))
-            logger.info(f"Restored best model (Val MRR={best_mrr:.4f})")
-        logger.info("Phase 3 complete.")
-
-    # -------------------------------------------------------------------------
-    # Evaluation
-    # -------------------------------------------------------------------------
+    def write_disease_ranks(self, path, records):
+        """rank: filtered rank in the record's group setting (unseen pairs ranked
+        without any training pair); rank_all: filtered rank in the `all` setting."""
+        drugs, diseases = self.data.ids["drug"], self.data.ids["disease"]
+        i, j = np.triu_indices(self.data.n_drugs, k=1)
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(("disease_id", "drug1_id", "drug2_id", "rank", "group", "rank_all"))
+            for d, pair, rank, group, rank_all in records:
+                writer.writerow((diseases[d], drugs[i[pair]], drugs[j[pair]], rank, group,
+                                 rank_all))
 
     @torch.no_grad()
-    def evaluate_full_space(self, loader, ks=None, stage2_k=2000):
-        if ks is None:
-            ks = [10, 20, 50, 100]
-        self.model.eval()
-        device      = self.device
-        n_drugs     = self.kg.n_drug
-        total_pairs = n_drugs * (n_drugs - 1) // 2
+    def _evaluate_drug(self, split, ranks_path=None):
+        """Rank every candidate disease for each labelled drug pair of the split."""
+        per_pair = defaultdict(list)
+        records = []
+        cases = self.data.by_pair[split]
+        pairs = sorted(cases)
+        pair_base = self.model.pair_bias(self.pairs).squeeze(-1)
+        for start, stop in chunks(len(pairs), self.args.disease_batch):
+            batch = pairs[start:stop]
+            scores = self.pair_scores(batch, pair_base)
+            for p, row in zip(batch, scores):
+                positives = cases[p]
+                known = self._filtered_diseases(p, positives)
+                if known:
+                    hidden = self.candidate_slot[np.fromiter(known, dtype=np.int64)]
+                    hidden = hidden[hidden >= 0]
+                    if len(hidden):
+                        row[self.tensor(hidden)] = -torch.inf
+                slots = self.candidate_slot[positives]
+                scored = slots >= 0
+                if not scored.any():
+                    continue
+                pos_ids = self.tensor(slots[scored])
+                thresholds = row[pos_ids]
+                ranks = (1 + ((row[None, :] > thresholds[:, None]) |
+                              ((row[None, :] == thresholds[:, None]) &
+                               (torch.arange(len(row), device=self.device)[None, :]
+                                < pos_ids[:, None]))).sum(1)).cpu().tolist()
+                # Candidates left after the filtered diseases were masked out.
+                candidates = int(torch.isfinite(row).sum())
+                per_pair["all"].append(self.disease_metrics(ranks, candidates))
+                grouped = defaultdict(list)
+                for d, rank in zip(positives[scored].tolist(), ranks):
+                    group = ("seen_disease" if d in self.disease_known
+                             else "unseen_disease")
+                    grouped[group].append(rank)
+                    records.append((d, int(p), rank, group))
+                for group, group_ranks in grouped.items():
+                    metrics = self.disease_metrics(group_ranks, candidates)
+                    per_pair[group].append({key: metrics[key] for key in
+                                            ("MRR", "Hits@1", "Hits@10", "Hits@100")})
+        result = {}
+        for group, rows in per_pair.items():
+            n = sum(1 for record in records if group == "all" or record[3] == group)
+            result[group] = {"pairs": len(rows), "n": n,
+                             **{key: float(np.mean([row[key] for row in rows]))
+                                for key in rows[0]}}
+        all_ranks = np.asarray([record[2] for record in records], dtype=np.float64)
+        result["all"]["average"] = "drug_pair"
+        result["all"]["record_MRR"] = float((1 / all_ranks).mean())
+        result["all"]["record_Hits@100"] = float((all_ranks <= 100).mean())
+        if ranks_path is not None:
+            self.write_ranks(ranks_path, records)
+        return result
 
-        drug_embs, disease_embs = self.encode_all()
-        pair_i, pair_j = self._build_pair_index()
-
-        logger.info("  [Eval] Precomputing S1 ...")
-        t0     = time.time()
-        s1_all = self.model.precompute_s1_scores_chunked(
-            drug_embs, pair_i, pair_j, batch_size=50000)
-        logger.info(f"  [Eval] S1 done in {time.time()-t0:.1f}s")
-
-        w = torch.softmax(self.model.score_weights, dim=0)
-        w1, w2, w3 = w[0].item(), w[1].item(), w[2].item()
-
-        disease_to_pos  = defaultdict(set)
-        all_pos_records = []
-        seen            = set()
-        for batch in loader:
-            for row in batch['pos']:
-                d, i, j = int(row[0]), int(row[1]), int(row[2])
-                ci, cj  = min(i,j), max(i,j)
-                disease_to_pos[d].add((ci, cj))
-                key = (d, ci, cj)
-                if key not in seen:
-                    seen.add(key)
-                    all_pos_records.append(key)
-
-        n_records = len(all_pos_records)
-        n_unique  = len(disease_to_pos)
-        logger.info(f"  [Eval] {n_records} records | {n_unique} diseases | "
-                    f"{total_pairs:,} pairs | stage2_k={stage2_k}")
-
-        ranks_per_record = {}
-        auc_list, aupr_list = [], []
-
-        for dis_num, (dis_idx, pos_set) in enumerate(disease_to_pos.items(), 1):
-            t0  = time.time()
-            e_d = disease_embs[dis_idx]
-
-            s2_per  = self.model.precompute_s2_scores(e_d, drug_embs, 4096)
-            s2_all  = s2_per[pair_i.long()] + s2_per[pair_j.long()]
-            coarse  = w1*s1_all + w2*s2_all
-
-            k2           = min(stage2_k, total_pairs)
-            _, top_flat  = torch.topk(coarse, k=k2)
-            top_i, top_j = pair_i.long()[top_flat], pair_j.long()[top_flat]
-            s3_top       = self.model.score_s3_pairs(e_d, drug_embs, top_i, top_j, 4096)
-            final_top    = w1*s1_all[top_flat] + w2*s2_all[top_flat] + w3*s3_top
-
-            final_scores           = coarse.clone()
-            final_scores[top_flat] = final_top
-
-            pos_list = list(pos_set)
-            pos_t    = torch.tensor(pos_list, dtype=torch.long, device=device)
-            flat_idx = _flat_pair_index(pos_t[:,0], pos_t[:,1], n_drugs)
-
-            sorted_desc = torch.argsort(final_scores, descending=True)
-            rank_lookup = torch.empty_like(sorted_desc)
-            rank_lookup[sorted_desc] = torch.arange(total_pairs, device=device) + 1
-            ranks_gpu = rank_lookup[flat_idx].cpu().tolist()
-
-            for k, pair in enumerate(pos_list):
-                ranks_per_record[(dis_idx, pair[0], pair[1])] = int(ranks_gpu[k])
-
-            sc_np  = final_scores.cpu().numpy()
-            fi_np  = flat_idx.cpu().numpy()
-            auc, aupr = _compute_auc_aupr_single(sc_np, fi_np)
-            del sc_np, final_scores, s2_all, coarse
-
-            if not np.isnan(auc):  auc_list.append(auc)
-            if not np.isnan(aupr): aupr_list.append(aupr)
-
-            #logger.info(
-            #    f"  [Eval] dis {dis_num}/{n_unique} (idx={dis_idx}) | "
-            #    f"pos={len(pos_list)} | AUC={auc:.4f} AUPR={aupr:.4f} | "
-            #    f"{time.time()-t0:.1f}s"
-            #)
-
-        all_ranks = [ranks_per_record[(d,i,j)] for d,i,j in all_pos_records]
-        metrics   = {**compute_ranking_metrics(all_ranks, ks),
-                     'AUC':  float(np.mean(auc_list))  if auc_list  else float('nan'),
-                     'AUPR': float(np.mean(aupr_list)) if aupr_list else float('nan')}
-        logger.info("  [Eval] " +
-                    " | ".join(f"{k}: {v:.4f}" for k,v in sorted(metrics.items())))
-        return metrics
-
-    # -------------------------------------------------------------------------
-    # Inference
-    # -------------------------------------------------------------------------
+    def write_ranks(self, path, records):
+        drugs, diseases = self.data.ids["drug"], self.data.ids["disease"]
+        n = self.data.n_drugs
+        i, j = np.triu_indices(n, k=1)
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(("disease_id", "drug1_id", "drug2_id", "rank", "group"))
+            for d, pair, rank, group in records:
+                writer.writerow((diseases[d], drugs[i[pair]], drugs[j[pair]], rank, group))
 
     @torch.no_grad()
-    def rank_all_pairs_for_disease(self, disease_id, disease2idx, drug_ids,
-                                   top_k=100, stage2_k=2000):
-        if len(drug_ids) != self.kg.n_drug:
-            raise ValueError(
-                f"len(drug_ids)={len(drug_ids)} != kg.n_drug={self.kg.n_drug}")
+    def rank_diseases(self, p, top):
+        """Top diseases for one drug pair, the drug task's counterpart of `rank`."""
+        row = self.pair_scores([p])[0]
+        known = self.pair_train_known.get(p, set())
+        if known:
+            hidden = self.candidate_slot[np.fromiter(known, dtype=np.int64)]
+            hidden = hidden[hidden >= 0]
+            if len(hidden):
+                row[self.tensor(hidden)] = -torch.inf
+        top = min(top, int(torch.isfinite(row).sum()))
+        if top == 0:
+            return []
+        chosen = row.topk(top).indices
+        ids = self.data.ids["disease"]
+        return [{"disease": ids[int(self.candidates[c])], "score": float(row[c])}
+                for c in chosen.tolist()]
+
+    @torch.no_grad()
+    def full_ranking(self, d, exclude="disease"):
+        """Every drug pair of disease d's full space, best first.
+
+        exclude: "none" keeps every pair; "disease" drops d's own training pairs (as in
+        `rank`); "all" drops every training pair (seen in any training disease).
+        Returns (pair ids, scores) as CPU numpy arrays in rank order; ties are ordered
+        by pair id, as in evaluation."""
+        if self.task != "disease":
+            raise ValueError("full_ranking supports the disease task only")
         self.model.eval()
-        n_drugs     = self.kg.n_drug
-        total_pairs = n_drugs * (n_drugs - 1) // 2
-        drug_embs, disease_embs = self.encode_all()
-        pair_i, pair_j = self._build_pair_index()
-        e_d = disease_embs[disease2idx[disease_id]]
+        scores = self.all_scores([d])[0]
+        keep = torch.ones(self.data.n_pairs, dtype=torch.bool, device=self.device)
+        if exclude == "all":
+            keep[self.tensor(np.asarray(self.data.train_pairs, dtype=np.int64))] = False
+        elif exclude == "disease":
+            own = self.train_known.get(d)
+            if own:
+                keep[self.tensor(np.fromiter(own, dtype=np.int64))] = False
+        elif exclude != "none":
+            raise ValueError(f"Unknown exclude option: {exclude}")
+        ids = keep.nonzero().flatten()
+        order = torch.sort(scores[ids], descending=True, stable=True).indices
+        ids = ids[order]
+        return ids.cpu().numpy(), scores[ids].float().cpu().numpy()
 
-        w  = torch.softmax(self.model.score_weights, dim=0)
-        w1, w2, w3 = w[0].item(), w[1].item(), w[2].item()
-
-        s1_all  = self.model.precompute_s1_scores_chunked(
-            drug_embs, pair_i, pair_j, 50000)
-        s2_per  = self.model.precompute_s2_scores(e_d, drug_embs, 4096)
-        s2_all  = s2_per[pair_i.long()] + s2_per[pair_j.long()]
-        coarse  = w1*s1_all + w2*s2_all
-
-        k2           = min(stage2_k, total_pairs)
-        _, top_flat  = torch.topk(coarse, k=k2)
-        top_i, top_j = pair_i.long()[top_flat], pair_j.long()[top_flat]
-        s3_top       = self.model.score_s3_pairs(e_d, drug_embs, top_i, top_j, 4096)
-        final_top    = w1*s1_all[top_flat] + w2*s2_all[top_flat] + w3*s3_top
-
-        _, best = torch.topk(final_top, k=min(top_k, k2))
-        return [
-            (drug_ids[top_i[b].item()], drug_ids[top_j[b].item()],
-             float(final_top[b].item()))
-            for b in best.tolist()
-        ]
+    @torch.no_grad()
+    def rank(self, d, top):
+        scores = self.all_scores([d])[0]
+        known = self.train_known.get(d, set())
+        if known:
+            scores[self.tensor(np.fromiter(known, dtype=np.int64))] = -torch.inf
+        top = min(top, self.data.n_pairs - len(known))
+        if top == 0:
+            return []
+        threshold = scores.topk(top).values[-1]
+        above = (scores > threshold).nonzero().flatten()
+        tied = (scores == threshold).nonzero().flatten()[:top - len(above)]
+        chosen = torch.cat((above, tied))
+        chosen = chosen[scores[chosen].argsort(descending=True, stable=True)]
+        ids = self.data.ids["drug"]
+        return [{"drug1": ids[i], "drug2": ids[j], "score": score}
+                for i, j, score in zip(self.i[chosen].tolist(), self.j[chosen].tolist(),
+                                       scores[chosen].tolist())]

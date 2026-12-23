@@ -1,419 +1,301 @@
-"""
-Drug Combination Ranking Model  —  v2.3 (CompGCN + Relation-Aware Attention)
+"""Relation-aware full-graph encoder and symmetric, factorized pair scorer."""
 
-Key design:
-  - Drug, Disease, Gene node features: purely learnable nn.Embedding
-  - node_type_mask: 0 = drug, 1 = disease, 2 = gene
-  - Three scorers: S1 (drug-drug synergy), S2 (drug-disease relevance), S3 (three-way)
-  - Final score = softmax_weighted sum of S1, S2, S3
-  - trainer.py / data.py / main.py: zero interface changes
-
-Changes vs v1 (R-GCN):
-  [enc-1] CompGCNConv replaces RGCNConv (Vashishth et al., ICLR 2020).
-  [enc-2] Relation-Aware Attention Gate (RAAG) after each CompGCN layer.
-  [enc-3] Basis decomposition for relation embeddings.
-
-Bug fixes:
-  [fix-A] HeterogeneousKGEncoder.forward: node feature init via torch.cat
-          instead of masked inplace assignment (x[mask]=emb) which broke
-          autograd version counters under retain_graph.
-  [fix-B] scatter_sum: uses scatter_add (functional) instead of index_add_.
-  [fix-C] CompGCNConv: fwd/inv split via float-mask multiply instead of
-          boolean slice to avoid storage-aliasing under retain_graph.
-  [fix-OOM] RAAG.forward: edge-chunked processing so peak memory per RAAG
-            layer is O(chunk_size * d) instead of O(E * d).
-            E=840,638 edges (bidirectional), d=512 → full materialization
-            was 840638 * 512 * 4 bytes ≈ 1.7 GB per tensor, several tensors
-            at once → OOM on 80 GB GPU when 3 encode_all() calls coexist.
-            With raag_chunk=50000 peak is ~100 MB per chunk.
-"""
+import math
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from torch import nn
+from torch.nn import functional as F
+
+from evidence import CONTEXT_FEATURES, feature_count
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Autograd-safe scatter
-# ─────────────────────────────────────────────────────────────────────────────
-
-def scatter_sum(src: torch.Tensor,
-                index: torch.Tensor,
-                dim_size: int) -> torch.Tensor:
-    """Functional sum-scatter — returns new tensor, never mutates existing one."""
-    C      = src.size(1)
-    idx_2d = index.unsqueeze(1).expand(-1, C)
-    base   = src.new_zeros(dim_size, C)
-    return base.scatter_add(0, idx_2d, src)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# CompGCN single-layer conv
-# ─────────────────────────────────────────────────────────────────────────────
-
-class CompGCNConv(nn.Module):
-    """
-    One CompGCN message-passing layer.
-
-    Operators: 'sub' | 'mult' | 'corr' (default: circular correlation via FFT).
-    Three channels: forward (W_O), inverse (W_I), self-loop (W_S).
-    Optional basis decomposition (num_bases > 0).
-    """
-
-    def __init__(
-        self,
-        d_in:      int,
-        d_out:     int,
-        num_rels:  int,
-        num_bases: int   = 4,
-        opn:       str   = 'corr',
-        dropout:   float = 0.1,
-    ):
+class GraphLayer(nn.Module):
+    def __init__(self, width, n_relations, dropout, edge_chunk, composition):
         super().__init__()
-        self.d_in      = d_in
-        self.d_out     = d_out
-        self.num_rels  = num_rels
-        self.num_bases = num_bases
-        self.opn       = opn
-        self.drop      = nn.Dropout(dropout)
+        self.relations = nn.Parameter(torch.empty(n_relations, width))
+        nn.init.normal_(self.relations, std=width ** -0.5)
+        self.direction = nn.ModuleList(nn.Linear(width, width, bias=False) for _ in range(2))
+        self.self_loop = nn.Linear(width, width)
+        self.norm = nn.LayerNorm(width)
+        self.value = nn.Linear(width, width, bias=False)
+        self.relation_key = nn.Linear(width, width, bias=False)
+        self.gate = nn.Linear(2 * width, 1)
+        self.attention_norm = nn.LayerNorm(width)
+        self.dropout = nn.Dropout(dropout)
+        self.chunk = edge_chunk
+        self.composition = composition
 
-        self.W_O = nn.Linear(d_in, d_out, bias=False)
-        self.W_I = nn.Linear(d_in, d_out, bias=False)
-        self.W_S = nn.Linear(d_in, d_out, bias=False)
+    def forward(self, x, edges):
+        corr = bool(edges) and self.composition == "corr"
+        node_fft = torch.fft.rfft(x) if corr else None
+        relation_fft = torch.fft.rfft(self.relations) if corr else None
+        aggregate = [torch.zeros_like(x), torch.zeros_like(x)]
+        for rel, direction, index in edges:
+            for part in index.split(self.chunk, dim=1):
+                src, dst = part
+                if corr:
+                    message = torch.fft.irfft(
+                        node_fft[src].conj() * relation_fft[rel], n=x.shape[-1])
+                else:
+                    message = x[src] * self.relations[rel]
+                aggregate[direction].index_add_(0, dst, self.dropout(message))
+        x = F.gelu(self.norm(self.self_loop(x) + self.direction[0](aggregate[0])
+                             + self.direction[1](aggregate[1])))
+        value = self.value(x)
+        keys = self.relation_key(self.relations)
+        context = torch.zeros_like(x)
+        for rel, _, index in edges:
+            for part in index.split(self.chunk, dim=1):
+                src, dst = part
+                features = torch.cat((x[dst], x[src] * keys[rel]), dim=-1)
+                weight = self.gate(F.leaky_relu(features, 0.2)).sigmoid()
+                context.index_add_(0, dst, self.dropout(value[src] * weight))
+        return self.dropout(self.attention_norm(x + context))
 
-        if num_bases > 0:
-            self.rel_bases  = nn.Parameter(torch.empty(num_bases, d_in))
-            self.rel_coeffs = nn.Parameter(torch.empty(num_rels,  num_bases))
-            nn.init.xavier_uniform_(self.rel_bases)
-            nn.init.xavier_uniform_(self.rel_coeffs)
+
+class SetEncoder(nn.Module):
+    """Transformer over an entity's typed KG-neighbor set.
+
+    A drug or disease is a SET of annotations (its target genes, phenotypes, comorbid
+    diseases, known indications), so there is no position encoding: order carries no
+    meaning. The CLS token is seeded with the entity's own embedding and read out as the
+    entity's representation, which lets a disease that was never seen in training still be
+    described by its annotations. `id_dropout` replaces that seed with a learned MASK
+    vector during training, so the encoder cannot lean on the entity id alone."""
+
+    def __init__(self, width, n_slots, layers=2, heads=4, dropout=0.1, id_dropout=0.15):
+        super().__init__()
+        self.slot = nn.Embedding(n_slots + 1, width)          # slot 0 is reserved for CLS
+        nn.init.normal_(self.slot.weight, std=width ** -0.5)
+        self.mask_token = nn.Parameter(torch.zeros(width))
+        self.id_dropout = id_dropout
+        self.input_norm = nn.LayerNorm(width)
+        self.blocks = nn.ModuleList(
+            nn.TransformerEncoderLayer(width, heads, dim_feedforward=4 * width,
+                                       dropout=dropout, activation="gelu",
+                                       batch_first=True, norm_first=True)
+            for _ in range(layers))
+        self.out = nn.Linear(width, width, bias=False)
+        # Zero init: the set encoder starts as a no-op, so training begins from exactly
+        # the message-passing behaviour and the ablation is clean.
+        nn.init.zeros_(self.out.weight)
+
+    def forward(self, seed, tokens, slots, mask):
+        """seed: (B, width) the entities' own embeddings; tokens/slots/mask: (B, K)."""
+        if self.training and self.id_dropout:
+            drop = torch.rand(len(seed), 1, device=seed.device) < self.id_dropout
+            seed = torch.where(drop, self.mask_token.expand_as(seed), seed)
+        x = torch.cat((seed[:, None] + self.slot.weight[0],
+                       tokens + self.slot(slots + 1)), dim=1)
+        x = self.input_norm(x)
+        # CLS is always visible; padded neighbor positions are not.
+        pad = torch.cat((torch.zeros_like(mask[:, :1]), ~mask), dim=1)
+        for block in self.blocks:
+            x = block(x, src_key_padding_mask=pad)
+        return self.out(x[:, 0])
+
+
+class Ranker(nn.Module):
+    def __init__(self, dataset, width=64, pair_dim=64, layers=2,
+                 dropout=0.1, edge_chunk=32768, composition="corr",
+                 interaction="cross-attention", attention_dim=32,
+                 pair_residual_dim=16, soft_neighbors=True, extra_evidence=True,
+                 drug_evidence=True, network_evidence=True, fusion="mlp", fusion_hidden=32,
+                 compat_evidence=True, evidence_version=2, set_encoder=True,
+                 set_layers=2, set_heads=4, set_tokens=24, id_dropout=0.15,
+                 set_chunk=4096, network_zscore=True, network_permutations=50):
+        super().__init__()
+        # Recorded in the checkpoint's model_config for reproducibility; the evidence
+        # module reads them. They do not change any tensor shape here.
+        self.network_zscore = network_zscore
+        self.network_permutations = network_permutations
+        self.drug_count = dataset.n_drugs
+        self.disease_count = len(dataset.ids["disease"])
+        self.embeddings = nn.ModuleList(nn.Embedding(len(dataset.ids[kind]), width)
+                                        for kind in dataset.types)
+        for table in self.embeddings:
+            nn.init.normal_(table.weight, std=width ** -0.5)
+        self.graph = nn.ModuleList(GraphLayer(width, dataset.n_relations, dropout,
+                                              edge_chunk, composition)
+                                   for _ in range(layers))
+        self.set_chunk = set_chunk
+        self.set_encoder = None
+        if set_encoder:
+            tokens, slots, mask = dataset.set_inputs(set_tokens)
+            self.register_buffer("set_token_ids", torch.as_tensor(tokens), persistent=False)
+            self.register_buffer("set_slot_ids", torch.as_tensor(slots), persistent=False)
+            self.register_buffer("set_mask", torch.as_tensor(mask), persistent=False)
+            self.set_encoder = SetEncoder(width, dataset.n_relations, set_layers, set_heads,
+                                          dropout, id_dropout)
+        self.s2 = nn.Sequential(nn.Linear(width * 3, width), nn.GELU(),
+                                nn.Linear(width, 1))
+        self.pair_encoder = nn.Sequential(nn.Linear(width * 3, width), nn.GELU(),
+                                          nn.Linear(width, pair_dim), nn.LayerNorm(pair_dim))
+        self.pair_bias = nn.Linear(pair_dim, 1, bias=False)
+        self.interaction = interaction
+        if interaction == "cross-attention":
+            self.query = nn.Linear(width, attention_dim, bias=False)
+            self.key = nn.Linear(width, attention_dim, bias=False)
+            self.value = nn.Linear(width, attention_dim, bias=False)
+            self.readout = nn.Linear(width, attention_dim, bias=False)
+        elif interaction == "dot":
+            self.query = nn.Linear(width, pair_dim, bias=False)
         else:
-            self.rel_emb = nn.Parameter(torch.empty(num_rels, d_in))
-            nn.init.xavier_uniform_(self.rel_emb)
+            raise ValueError(f"Unknown disease interaction: {interaction}")
+        self.query_scale = math.sqrt(self.query.out_features)
+        self.pair_residual_dim = pair_residual_dim
+        if pair_residual_dim:
+            # Keep pretraining's random stream comparable when toggling the residual.
+            with torch.random.fork_rng(devices=[]):
+                self.residual_query = nn.Linear(width, pair_residual_dim, bias=False)
+                self.residual_pair = nn.Linear(pair_dim, pair_residual_dim, bias=False)
+            nn.init.zeros_(self.residual_query.weight)
+        self.soft_neighbors = soft_neighbors
+        if soft_neighbors:
+            self.soft_neighbor_weight = nn.Parameter(torch.zeros(2))
+        # Feature order (see EvidenceBatch.block):
+        #   base: neighbor support, gene-neighbor support, coverage, gain, availability;
+        #   extra: KG-linked drug count, both linked, log(1 + pair training count);
+        #   drug: comorbidity and gene-neighbor drug support (sum, product, min),
+        #         drug training count (sum, product);
+        #   network: proximity (sum, product), target separation
+        #            (version 1 also: both in network, a duplicate of availability);
+        #   compat: neighbor co-usage (comorbidity, gene), log(1 + co-usage count),
+        #           target Jaccard, network-neighborhood Jaccard.
+        # Sums start positive so the evidence counts from the first step.
+        self.extra_evidence = extra_evidence
+        self.drug_evidence = drug_evidence
+        self.network_evidence = network_evidence
+        initial = [1.0, 1.0, 1.0, 1.0, 0.0]
+        initial += [1.0, 1.0, 1.0] if extra_evidence else []
+        initial += [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0] if drug_evidence else []
+        if network_evidence:
+            initial += [1.0, 0.0, 0.0] + ([0.0] if evidence_version == 1 else [])
+        initial += [1.0, 1.0, 1.0, 0.0, 0.0] if compat_evidence else []
+        assert len(initial) == feature_count(extra_evidence, drug_evidence, network_evidence,
+                                             compat_evidence, evidence_version)
+        self.evidence_weight = nn.Parameter(torch.tensor(initial))
+        # Weight of the frozen coarse (S2) score inside the full-space objective.
+        self.coarse_weight = nn.Parameter(torch.ones(()))
+        if fusion not in ("linear", "mlp"):
+            raise ValueError(f"Unknown evidence fusion: {fusion}")
+        self.fusion = fusion
+        if fusion == "mlp":
+            features = len(initial)
+            with torch.random.fork_rng(devices=[]):
+                # Per-disease gate on each evidence weight: 2 * sigmoid(0) = 1 at start.
+                self.evidence_gate = nn.Linear(CONTEXT_FEATURES, features)
+                # Residual MLP over evidence, both score parts and disease context.
+                self.fusion_mlp = nn.Sequential(
+                    nn.Linear(features + 2 + CONTEXT_FEATURES, fusion_hidden), nn.GELU(),
+                    nn.Linear(fusion_hidden, 1))
+            nn.init.zeros_(self.evidence_gate.weight)
+            nn.init.zeros_(self.evidence_gate.bias)
+            nn.init.zeros_(self.fusion_mlp[-1].weight)
+            nn.init.zeros_(self.fusion_mlp[-1].bias)
 
-        self.W_rel = nn.Linear(d_in, d_out, bias=False)
-        self.bias  = nn.Parameter(torch.zeros(d_out))
+    def scalar_parameters(self):
+        """Few-element mixing weights that need a larger learning rate than projections."""
+        params = [self.evidence_weight, self.coarse_weight]
+        if self.soft_neighbors:
+            params.append(self.soft_neighbor_weight)
+        return params
 
-    def _rel_embeddings(self) -> torch.Tensor:
-        if self.num_bases > 0:
-            return self.rel_coeffs @ self.rel_bases
-        return self.rel_emb
+    def combine(self, coarse, interaction, features, disease_context):
+        """Final pair score from the coarse sum, the learned interaction and evidence.
+
+        coarse, interaction: (diseases, pairs); features: (diseases, pairs, K);
+        disease_context: (diseases, CONTEXT_FEATURES)."""
+        if self.fusion == "linear":
+            evidence = features @ self.evidence_weight
+            return self.coarse_weight * coarse + interaction + evidence
+        weights = self.evidence_weight * 2 * self.evidence_gate(disease_context).sigmoid()
+        evidence = (features @ weights[:, :, None]).squeeze(-1)
+        # Score inputs enter as fixed features: their gradients stay on the linear path,
+        # which keeps the blockwise pair-base gradient in the trainer exact.
+        signed_log = lambda x: x.sign() * x.abs().log1p()
+        width = features.shape[1]
+        x = torch.cat((features, signed_log(coarse.detach())[..., None],
+                       signed_log(interaction.detach())[..., None],
+                       disease_context[:, None].expand(-1, width, -1)), dim=-1)
+        return (self.coarse_weight * coarse + interaction + evidence
+                + self.fusion_mlp(x).squeeze(-1))
+
+    def encode_sets(self, initial, set_inputs=None):
+        """Set-encoder representation of every drug and disease, in node-id order."""
+        tokens, slots, mask = ((self.set_token_ids, self.set_slot_ids, self.set_mask)
+                               if set_inputs is None else set_inputs)
+        entities = len(tokens)
+        chunk = self.set_chunk if self.set_chunk else entities
+        parts = []
+        for start in range(0, entities, chunk):
+            stop = min(entities, start + chunk)
+            ids = tokens[start:stop]
+            parts.append(self.set_encoder(initial[start:stop], initial[ids],
+                                          slots[start:stop],
+                                          mask[start:stop]))
+        return torch.cat(parts)
+
+    def encode(self, edges, set_inputs=None):
+        initial = torch.cat([table.weight for table in self.embeddings], dim=0)
+        x = initial
+        for layer in self.graph:
+            x = layer(x, edges)
+        x = x + initial
+        if self.set_encoder is not None:
+            entities = len(self.set_token_ids)
+            x = torch.cat((x[:entities] + self.encode_sets(initial, set_inputs), x[entities:]))
+        return x[:self.drug_count], x[self.drug_count:self.drug_count + self.disease_count]
+
+    def single(self, disease, drug):
+        return self.s2(torch.cat((disease, drug, disease * drug), dim=-1)).squeeze(-1)
+
+    def pair(self, a, b):
+        return self.pair_encoder(torch.cat((a + b, a * b, (a - b).abs()), dim=-1))
 
     @staticmethod
-    def _ccorr(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        fa = torch.fft.rfft(a, dim=-1)
-        fb = torch.fft.rfft(b, dim=-1)
-        return torch.fft.irfft(fa.conj() * fb, n=a.size(-1), dim=-1)
+    def mix_drugs(logit_i, logit_j, value_i, value_j):
+        """Two-key softmax, followed by the disease-specific value readout."""
+        weight = (logit_i - logit_j).sigmoid()
+        return torch.lerp(value_j, value_i, weight)
 
-    def _compose(self, h: torch.Tensor, hr: torch.Tensor) -> torch.Tensor:
-        if self.opn == 'sub':  return h - hr
-        if self.opn == 'mult': return h * hr
-        if self.opn == 'corr': return self._ccorr(h, hr)
-        raise ValueError(f'Unknown opn: {self.opn}')
+    def fine_context(self, diseases, drugs, prototypes=None):
+        """Compute the small disease/drug tables once per disease batch."""
+        q = self.query(diseases)
+        if self.interaction == "dot":
+            context = ()
+            pair_query = q / self.query_scale
+        else:
+            logits = (q @ self.key(drugs).T) / self.query_scale
+            values = self.readout(diseases) @ self.value(drugs).T
+            context = (logits, values)
+            pair_query = None
+        if self.pair_residual_dim:
+            # Fold W_z into the disease query to reuse frozen pair embeddings.
+            residual = (self.residual_query(diseases) @ self.residual_pair.weight
+                        / math.sqrt(self.pair_residual_dim))
+            pair_query = residual if pair_query is None else pair_query + residual
+        if pair_query is not None:
+            context += (pair_query,)
+        if self.soft_neighbors:
+            context += ((prototypes * self.soft_neighbor_weight[None, :, None]).sum(1),)
+        return context
 
-    def forward(self, x, edge_index, edge_type):
-        N        = x.size(0)
-        src, dst = edge_index[0], edge_index[1]
+    def interaction_block(self, context, z, i, j, inverse_norm):
+        if self.interaction == "cross-attention":
+            logits, values, *context = context
+            score = self.mix_drugs(logits[:, i], logits[:, j], values[:, i], values[:, j])
+        else:
+            score = 0.0
+        if self.interaction == "dot" or self.pair_residual_dim:
+            score = score + context[0] @ z.T
+        if self.soft_neighbors:
+            score = score + (context[-1] @ z.T) * inverse_norm
+        return score
 
-        rel_embs = self._rel_embeddings()
-        composed = self._compose(x[src], rel_embs[edge_type])
-        composed = self.drop(composed)
-
-        # [fix-C] float-mask to avoid boolean-slice storage aliasing
-        half_R  = self.num_rels // 2
-        is_fwd  = (edge_type < half_R).float().unsqueeze(1)
-        is_inv  = 1.0 - is_fwd
-
-        agg_fwd = self.W_O(scatter_sum(composed * is_fwd, dst, N))
-        agg_inv = self.W_I(scatter_sum(composed * is_inv, dst, N))
-        x_out   = agg_fwd + agg_inv + self.W_S(x) + self.bias
-        rel_out = self.W_rel(rel_embs)
-        return x_out, rel_out
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Relation-Aware Attention Gate  (edge-chunked to avoid OOM)
-# ─────────────────────────────────────────────────────────────────────────────
-
-class RelationAwareAttentionGate(nn.Module):
-    """
-    Per-edge soft attention gate conditioned on (node_dst, relation, node_src).
-
-    [fix-OOM] forward() processes edges in chunks of `chunk_size` so peak
-    memory is O(chunk_size * d) instead of O(E * d).
-
-    With E=840,638 and d=512:
-      Full materialisation: 840638 × 512 × 4B × (several tensors) ≈ 5-8 GB
-      Chunked (50k edges):  50000  × 512 × 4B × (several tensors) ≈ 0.4 GB
-
-    chunk_size is set at construction time via the `raag_chunk` config key
-    (default 50,000 edges per chunk).
-    """
-
-    def __init__(self, d: int, num_rels: int,
-                 dropout: float = 0.1, chunk_size: int = 50_000):
-        super().__init__()
-        self.chunk_size = chunk_size
-        self.W_a     = nn.Linear(d * 2, 1, bias=True)
-        self.W_v     = nn.Linear(d, d,     bias=False)
-        self.W_r_att = nn.Linear(d, d,     bias=False)
-        self.drop    = nn.Dropout(dropout)
-        self.norm    = nn.LayerNorm(d)
-
-    def forward(self, x, rel_embs, edge_index, edge_type):
-        N        = x.size(0)
-        d        = x.size(1)
-        src, dst = edge_index[0], edge_index[1]
-        E        = src.size(0)
-
-        # Accumulate weighted messages in chunks to cap peak VRAM
-        # Each chunk: O(chunk_size * d) — safe even for large KGs
-        acc = x.new_zeros(N, d)   # will hold Σ α·W_v(x[src])
-
-        for start in range(0, E, self.chunk_size):
-            end = min(start + self.chunk_size, E)
-
-            s_c   = src[start:end]             # [C]
-            d_c   = dst[start:end]             # [C]
-            et_c  = edge_type[start:end]        # [C]
-
-            h_r       = self.W_r_att(rel_embs[et_c])    # [C, d]
-            h_src_r   = x[s_c] * h_r                    # [C, d]
-            gate_in   = torch.cat([x[d_c], h_src_r], dim=-1)  # [C, 2d]
-            alpha     = torch.sigmoid(
-                self.W_a(F.leaky_relu(gate_in, 0.2))
-            )                                             # [C, 1]
-            val       = self.W_v(x[s_c]) * alpha          # [C, d]
-            val       = self.drop(val)
-
-            # scatter_add into acc
-            idx_2d = d_c.unsqueeze(1).expand(-1, d)
-            acc    = acc.scatter_add(0, idx_2d, val)
-
-        return self.norm(x + acc)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# KG encoder
-# ─────────────────────────────────────────────────────────────────────────────
-
-class HeterogeneousKGEncoder(nn.Module):
-    """
-    Multi-layer CompGCN + RAAG encoder.
-    Per-layer: CompGCNConv → LayerNorm(GELU) → RAAG → Dropout
-    Output: x + residual_proj(x_init)
-
-    [fix-A] Initial x built via torch.cat (no inplace masked assignment).
-    """
-
-    def __init__(
-        self,
-        d_hidden:      int,
-        d_out:         int,
-        num_relations: int,
-        num_drugs:     int,
-        num_diseases:  int,
-        num_genes:     int,
-        num_layers:    int   = 3,
-        num_bases:     int   = 4,
-        opn:           str   = 'corr',
-        dropout:       float = 0.1,
-        raag_chunk:    int   = 50_000,
-    ):
-        super().__init__()
-
-        self.drug_embedding    = nn.Embedding(num_drugs,    d_hidden)
-        self.disease_embedding = nn.Embedding(num_diseases, d_hidden)
-        self.gene_embedding    = nn.Embedding(num_genes,    d_hidden)
-        for emb in (self.drug_embedding, self.disease_embedding, self.gene_embedding):
-            nn.init.xavier_uniform_(emb.weight)
-
-        dims = [d_hidden] * num_layers + [d_out]
-
-        self.convs = nn.ModuleList([
-            CompGCNConv(dims[i], dims[i+1], num_relations, num_bases, opn, dropout)
-            for i in range(num_layers)
-        ])
-        self.norms   = nn.ModuleList([nn.LayerNorm(dims[i+1]) for i in range(num_layers)])
-        self.raags   = nn.ModuleList([
-            RelationAwareAttentionGate(dims[i+1], num_relations, dropout, raag_chunk)
-            for i in range(num_layers)
-        ])
-        self.dropout = nn.Dropout(dropout)
-        self.residual_proj = (
-            nn.Linear(d_hidden, d_out) if d_hidden != d_out else nn.Identity()
-        )
-
-    def forward(self, drug_indices, disease_indices, gene_indices,
-                node_type_mask, edge_index, edge_type):
-        # [fix-A] Pure functional init — no inplace masked assignment
-        drug_e    = self.drug_embedding(drug_indices)
-        disease_e = self.disease_embedding(disease_indices)
-        gene_e    = self.gene_embedding(gene_indices)
-        x         = torch.cat([drug_e, disease_e, gene_e], dim=0)
-
-        residual = self.residual_proj(x)
-
-        for conv, norm, raag in zip(self.convs, self.norms, self.raags):
-            x, rel_out = conv(x, edge_index, edge_type)
-            x = norm(x)
-            x = F.gelu(x)
-            x = raag(x, rel_out, edge_index, edge_type)
-            x = self.dropout(x)
-
-        return x + residual
-
-
-# Backward-compat alias
-HeterogeneousKGAttention = HeterogeneousKGEncoder
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Scorers  (unchanged from v1)
-# ─────────────────────────────────────────────────────────────────────────────
-
-class DrugSynergyScorer(nn.Module):
-    def __init__(self, d_emb: int, dropout: float = 0.1):
-        super().__init__()
-        self.mlp = nn.Sequential(
-            nn.Linear(d_emb * 3, d_emb), nn.LayerNorm(d_emb), nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(d_emb, d_emb // 2), nn.GELU(),
-            nn.Linear(d_emb // 2, 1),
-        )
-
-    def forward(self, e_i, e_j):
-        return self.mlp(torch.cat([e_i+e_j, e_i*e_j, (e_i-e_j).abs()], -1)).squeeze(-1)
-
-
-class DrugDiseaseRelevanceScorer(nn.Module):
-    def __init__(self, d_emb: int, dropout: float = 0.1):
-        super().__init__()
-        self.mlp = nn.Sequential(
-            nn.Linear(d_emb * 3, d_emb), nn.LayerNorm(d_emb), nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(d_emb, d_emb // 2), nn.GELU(),
-            nn.Linear(d_emb // 2, 1),
-        )
-
-    def forward(self, e_disease, e_drug):
-        return self.mlp(torch.cat([e_disease, e_drug, e_disease*e_drug], -1)).squeeze(-1)
-
-
-class ThreeWayInteractionScorer(nn.Module):
-    """S3: disease-specific combination scorer. drug_i/j share type_emb[1] → symmetric."""
-
-    def __init__(self, d_emb: int, n_heads: int = 8, dropout: float = 0.1):
-        super().__init__()
-        self.type_emb = nn.Embedding(2, d_emb)
-        enc_layer = nn.TransformerEncoderLayer(
-            d_model=d_emb, nhead=n_heads, dim_feedforward=d_emb*2,
-            dropout=dropout, batch_first=True, norm_first=True,
-        )
-        self.transformer = nn.TransformerEncoder(enc_layer, num_layers=2)
-        self.head = nn.Sequential(
-            nn.Linear(d_emb*3, d_emb), nn.GELU(), nn.Linear(d_emb, 1),
-        )
-
-    def forward(self, e_disease, e_drug_i, e_drug_j):
-        type_ids  = torch.tensor([0, 1, 1], device=e_disease.device)
-        type_embs = self.type_emb(type_ids)
-        tokens    = torch.stack([e_disease, e_drug_i, e_drug_j], 1) + type_embs
-        out       = self.transformer(tokens)
-        flat      = torch.cat([out[:,0], out[:,1:].mean(1), out[:,0]*out[:,1:].mean(1)], -1)
-        return self.head(flat).squeeze(-1)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Full model
-# ─────────────────────────────────────────────────────────────────────────────
-
-class DrugCombinationModel(nn.Module):
-    """
-    End-to-end drug combination ranking model.
-
-    New config keys vs v1 (all optional):
-        num_bases  (int, default 4)       : basis vectors for relation decomp
-        opn        (str, default 'corr')  : CompGCN composition operator
-        raag_chunk (int, default 50000)   : edges per RAAG chunk (memory control)
-    """
-
-    def __init__(self, config: dict):
-        super().__init__()
-        self.config = config
-
-        self.kg_attention = HeterogeneousKGEncoder(
-            d_hidden      = config['d_hidden'],
-            d_out         = config['d_emb'],
-            num_relations = config['n_relations'],
-            num_drugs     = config['n_drugs'],
-            num_diseases  = config['n_diseases'],
-            num_genes     = config['n_genes'],
-            num_layers    = config.get('n_layers',   3),
-            num_bases     = config.get('num_bases',  4),
-            opn           = config.get('opn',       'corr'),
-            dropout       = config.get('dropout',    0.1),
-            raag_chunk    = config.get('raag_chunk', 50_000),
-        )
-
-        d_emb   = config['d_emb']
-        dropout = config.get('dropout', 0.1)
-        n_heads = config.get('n_heads', 8)
-
-        self.s1_synergy    = DrugSynergyScorer(d_emb, dropout)
-        self.s2_relevance  = DrugDiseaseRelevanceScorer(d_emb, dropout)
-        self.s3_threeway   = ThreeWayInteractionScorer(d_emb, n_heads, dropout)
-        self.score_weights = nn.Parameter(torch.ones(3))
-
-    def encode_all(self, drug_indices, disease_indices, gene_indices,
-                   node_type_mask, edge_index, edge_type):
-        n_drug    = drug_indices.size(0)
-        n_disease = disease_indices.size(0)
-        x_all     = self.kg_attention(
-            drug_indices, disease_indices, gene_indices,
-            node_type_mask, edge_index, edge_type,
-        )
-        return x_all[:n_drug], x_all[n_drug: n_drug + n_disease]
-
-    def score_triplets(self, e_disease, e_drug_i, e_drug_j):
-        s1    = self.s1_synergy(e_drug_i, e_drug_j)
-        s2    = self.s2_relevance(e_disease, e_drug_i) + \
-                self.s2_relevance(e_disease, e_drug_j)
-        s3    = self.s3_threeway(e_disease, e_drug_i, e_drug_j)
-        w     = F.softmax(self.score_weights, dim=0)
-        final = w[0]*s1 + w[1]*s2 + w[2]*s3
-        return {'s1': s1, 's2': s2, 's3': s3, 'final': final}
-
-    def forward(self, drug_indices, disease_indices, gene_indices,
-                node_type_mask, edge_index, edge_type,
-                disease_idx, drug_i_idx, drug_j_idx):
-        de, dre = self.encode_all(drug_indices, disease_indices, gene_indices,
-                                  node_type_mask, edge_index, edge_type)
-        return self.score_triplets(de[disease_idx], dre[drug_i_idx], dre[drug_j_idx])
-
-    # ── Fast batch scoring APIs (unchanged from v1) ────────────────────────
-
-    @torch.no_grad()
-    def precompute_s2_scores(self, e_disease, drug_embs, batch_size=4096):
-        scores, e_d = [], e_disease.unsqueeze(0)
-        for s in range(0, drug_embs.size(0), batch_size):
-            e = min(s+batch_size, drug_embs.size(0))
-            scores.append(self.s2_relevance(e_d.expand(e-s,-1), drug_embs[s:e]))
-        return torch.cat(scores)
-
-    @torch.no_grad()
-    def precompute_s1_scores_chunked(self, drug_embs, pair_i, pair_j, batch_size=50000):
-        scores, pi, pj = [], pair_i.long(), pair_j.long()
-        for s in range(0, pair_i.size(0), batch_size):
-            e = min(s+batch_size, pair_i.size(0))
-            scores.append(self.s1_synergy(drug_embs[pi[s:e]], drug_embs[pj[s:e]]))
-        return torch.cat(scores)
-
-    @torch.no_grad()
-    def score_s3_pairs(self, e_disease, drug_embs, pair_i_sub, pair_j_sub, batch_size=4096):
-        scores, e_d = [], e_disease.unsqueeze(0)
-        pi, pj = pair_i_sub.long(), pair_j_sub.long()
-        for s in range(0, pair_i_sub.size(0), batch_size):
-            e = min(s+batch_size, pair_i_sub.size(0))
-            scores.append(self.s3_threeway(
-                e_d.expand(e-s,-1), drug_embs[pi[s:e]], drug_embs[pj[s:e]]))
-        return torch.cat(scores)
+    def freeze_for_full_space(self):
+        if self.set_encoder is not None:
+            self.set_encoder.requires_grad_(False)
+        for module in (self.embeddings, self.graph, self.pair_encoder, self.s2):
+            module.requires_grad_(False)
+        self.eval()

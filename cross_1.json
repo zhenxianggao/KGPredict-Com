@@ -1,0 +1,17 @@
+{
+  "columns": {"source": "node1", "relation": "relation", "target": "node2"},
+  "entities": {
+    "drug": "drug_ids.csv",
+    "disease": "disease_ids.csv",
+    "gene": "gene_ids.csv",
+    "hpo": "hpo_ids.csv",
+    "mp": "mp_ids.csv"
+  },
+  "add_inverse": true,
+  "roles": {
+    "disease_neighbors": [{"relation": "COMORBIDITY", "direction": "both"}],
+    "disease_gene": [{"relation": "DISEASE_GENE"}],
+    "drug_gene": [{"relation": "DRUG_GENE"}],
+    "drug_disease_positive": [{"relation": "DRUG_DISEASE"}]
+  }
+}
