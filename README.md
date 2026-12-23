@@ -1,12 +1,51 @@
-CUDA_VISIBLE_DEVICES=0 python main.py \
-  --data_dir ./data \
-  --drug_ids  ./data/drug_ids.csv \
-  --disease_ids ./data/disease_ids.csv \
-  --d_hidden 512 --d_emb 512 \
-  --n_layers 2 \
-  --phase1_epochs 100 \
-  --phase2_epochs 100 \
-  --phase3_epochs 1000 \
-  --batch_size 64 --neg_ratio 5 \
-  --stage1_k 500 --top_k 100 \
-  --patience 1000
+CUDA_VISIBLE_DEVICES=1 python main.py \
+  --mode train \
+  --data-dir ./data_cross_1 \
+  --schema cross_1.json \
+  --output-dir ./outputs_cross_1 \
+  --device auto \
+  --seed 42 \
+  --width 64 \
+  --pair-dim 64 \
+  --interaction cross-attention \
+  --attention-dim 32 \
+  --pair-residual-dim 16 \
+  --soft-neighbors \
+  --extra-evidence \
+  --drug-evidence \
+  --network-evidence \
+  --fusion mlp \
+  --fusion-hidden 32 \
+  --set-encoder \
+  --set-layers 2 \
+  --set-heads 4 \
+  --set-tokens 24 \
+  --id-dropout 0.15 \
+  --set-chunk 4096 \
+  --network-zscore \
+  --network-permutations 50 \
+  --compat-evidence \
+  --novel-weight 2.5 \
+  --pair-dropout 0.3 \
+  --scalar-l2 1e-3 \
+  --full-schedule cosine \
+  --front-weight 0.25 \
+  --front-temperature 0.5 \
+  --front-target-rank 10 \
+  --mask-fraction 0.15 \
+  --filter-train disease \
+  --gene-neighbors 16 \
+  --layers 2 \
+  --composition corr \
+  --edge-chunk 32768 \
+  --pair-chunk 32768 \
+  --batch-size 256 \
+  --disease-batch 8 \
+  --encoder-every 1 \
+  --phase1-epochs 5 \
+  --phase2-epochs 5 \
+  --full-epochs 5 \
+  --eval-every 1 \
+  --lr 1e-3 \
+  --full-lr 1e-3 \
+  --evidence-lr 3e-2
