@@ -1,7 +1,6 @@
 CUDA_VISIBLE_DEVICES=1 python main.py \
   --mode train \
   --data-dir ./data_cross_1 \
-  --schema cross_1.json \
   --output-dir ./outputs_cross_1 \
   --device auto \
   --seed 42 \
@@ -24,7 +23,6 @@ CUDA_VISIBLE_DEVICES=1 python main.py \
   --set-chunk 4096 \
   --network-zscore \
   --network-permutations 50 \
-  --compat-evidence \
   --novel-weight 2.5 \
   --pair-dropout 0.3 \
   --scalar-l2 1e-3 \
@@ -34,7 +32,6 @@ CUDA_VISIBLE_DEVICES=1 python main.py \
   --front-target-rank 10 \
   --mask-fraction 0.15 \
   --filter-train disease \
-  --gene-neighbors 16 \
   --layers 2 \
   --composition corr \
   --edge-chunk 32768 \
@@ -42,9 +39,9 @@ CUDA_VISIBLE_DEVICES=1 python main.py \
   --batch-size 256 \
   --disease-batch 8 \
   --encoder-every 1 \
-  --phase1-epochs 5 \
-  --phase2-epochs 5 \
-  --full-epochs 5 \
+  --phase1-epochs 200 \
+  --phase2-epochs 200 \
+  --full-epochs 200 \
   --eval-every 1 \
   --lr 1e-3 \
   --full-lr 1e-3 \
